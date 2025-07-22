@@ -13,7 +13,7 @@ export const getDbaiAnswerRoute: FastifyPluginAsyncZod = async app => {
           question: z.string(),
         }),
         response: {
-          200: z.object({ answer: z.string() }),
+          200: z.any(),
         },
       },
     },

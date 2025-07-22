@@ -9,6 +9,7 @@ import {
 } from 'fastify-type-provider-zod'
 import { env } from './env'
 import { getDbaiAnswerRoute } from './routes/get-dbai-answer-route'
+import { getPostgresSchema } from './routes/get-pg-schema'
 
 const app = fastify()
 
@@ -31,6 +32,8 @@ app.register(fastifySwaggerUi, {
 })
 
 app.register(getDbaiAnswerRoute)
+
+app.register(getPostgresSchema)
 
 app.listen({ port: env.PORT }).then(() => {
   console.log('HTTP server running!')

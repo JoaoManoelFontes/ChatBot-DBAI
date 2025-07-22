@@ -1,45 +1,34 @@
-import { createClient } from 'redis'
-import { env } from '../../env'
-import { schema } from './types'
+import crypto from 'node:crypto'
+import Redis from 'ioredis'
 
-const PRODUCTS_KEY_PREFIX = 'faq'
-export const PRODUCTS_INDEX_KEY = 'idx:faq'
+const redis = new Redis()
 
-let nodeRedisClient: ReturnType<typeof createClient> | undefined
-
-export const getNodeRedisClient = async () => {
-  if (!nodeRedisClient) {
-    nodeRedisClient = createClient({ url: env.REDIS_URL })
-    await nodeRedisClient.connect()
-  }
-  return nodeRedisClient
+function getQuestionKey(question: string): string {
+  const normalized = question.trim().toLowerCase()
+  const hash = crypto.createHash('sha256').update(normalized).digest('hex')
+  return `grafana_question_cache:${hash}`
 }
 
-async function createVectorIndex() {
-  const nodeRedisClient = await getNodeRedisClient()
+export async function getQueryByQuestion(question: string) {
+  const key = getQuestionKey(question)
+  const cached = await redis.get(key)
 
-  try {
-    try {
-      await nodeRedisClient.ft.dropIndex(PRODUCTS_INDEX_KEY)
-      console.log('Index removed successfully!')
-    } catch (error) {
-      if (error.message.includes('Unknown Index name')) {
-        console.log('Index does not exist.')
-      } else {
-        console.error('Error removing index: ', error)
-        return
-      }
-    }
-
-    await nodeRedisClient.ft.create(PRODUCTS_INDEX_KEY, schema, {
-      ON: 'JSON',
-      PREFIX: PRODUCTS_KEY_PREFIX,
-    })
-    console.log('Index created successfully!')
-  } catch (error) {
-    console.error('Error creating index:', error)
+  if (cached) {
+    await redis.expire(key, 3600)
+    return JSON.parse(cached)
   }
+
+  return null
 }
-;(async () => {
-  await createVectorIndex()
-})()
+
+export async function storeQueryForQuestion(
+  question: string,
+  query: string,
+  params: any
+) {
+  console.log('Storing query for question:', question)
+
+  const key = getQuestionKey(question)
+  const value = JSON.stringify({ query, params })
+  await redis.set(key, value, 'EX', 3600) // TTL de 1h
+}

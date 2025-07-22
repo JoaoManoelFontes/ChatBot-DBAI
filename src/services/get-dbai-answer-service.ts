@@ -2,23 +2,42 @@ import { generateText, tool } from 'ai'
 import z from 'zod'
 import { openai } from '../ai/model'
 import { pg } from '../db/pg/pg-client'
-import { storeFAQ } from '../db/redis/caching-storage'
-import { findCachedFAQ } from '../db/redis/similarity-search'
+import { storeQueryForQuestion } from '../db/redis/redis-client'
+import { getQueryByQuestion } from '../db/redis/redis-client'
 import { isSafeQuery } from '../db/utils/verify-ai-query'
 import {
   SYSTEM_PROMPT,
   TOOL_DESCRIPTION_PROMPT,
   TOOL_PARAMETERS_DESCRIPTIONS,
 } from '../properties/dbai-properties'
-import { getDatabaseSchema } from '../utils/get-database-schema'
+import { getDatabaseSchemaWithRelations } from '../utils/get-json-db-schema'
+import { formatPgResultToGrafana } from '../utils/pg-to-grafana'
 
 interface getDbaiAnswerParams {
   question: string
 }
 
 export async function getDbaiAnswer({ question }: getDbaiAnswerParams) {
-  const databaseSchema = await getDatabaseSchema()
-  const cachedAnswer = await findCachedFAQ(question)
+  const databaseSchema = JSON.stringify(await getDatabaseSchemaWithRelations())
+
+  const cachedAnswer = await getQueryByQuestion(question)
+
+  if (cachedAnswer) {
+    if (!isSafeQuery(cachedAnswer.query)) {
+      return JSON.stringify({ error: 'Unsafe query' })
+    }
+
+    try {
+      const pgResult = await pg.unsafe(
+        cachedAnswer.query,
+        cachedAnswer.params.param
+      )
+      const grafanaResult = formatPgResultToGrafana(pgResult)
+      return grafanaResult
+    } catch (error) {
+      return JSON.stringify({ error: error.message })
+    }
+  }
 
   const answer = await generateText({
     model: openai,
@@ -39,7 +58,7 @@ export async function getDbaiAnswer({ question }: getDbaiAnswerParams) {
           }
           try {
             const result = await pg.unsafe(query, params)
-            return JSON.stringify(result)
+            return result
           } catch (error) {
             return JSON.stringify({ error: error.message })
           }
@@ -47,18 +66,18 @@ export async function getDbaiAnswer({ question }: getDbaiAnswerParams) {
       }),
     },
     maxSteps: 3,
-    system: SYSTEM_PROMPT(cachedAnswer?.answer ?? 'No cached answer found'),
+    system: SYSTEM_PROMPT,
   })
 
-  if (cachedAnswer && answer.text === cachedAnswer.answer) {
-    return { answer: cachedAnswer.answer }
-  }
+  const jsonAnswer = JSON.parse(answer.text)
 
   queueMicrotask(() => {
-    storeFAQ(question, answer.text).catch(err =>
-      console.error('Failed to store FAQ in cache:', err)
-    )
+    storeQueryForQuestion(
+      question,
+      jsonAnswer.generated_sql,
+      jsonAnswer.sql_params
+    ).catch(err => console.error('Failed to store FAQ in cache:', err))
   })
 
-  return { answer: answer.text }
+  return jsonAnswer.grafana_result
 }

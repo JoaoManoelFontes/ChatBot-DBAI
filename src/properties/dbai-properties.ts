@@ -1,33 +1,62 @@
-export const SYSTEM_PROMPT = (cachedAnswer: string) =>
-  `
-You are a chatbot that answers questions about the projects postgres database.
-The project is about a event and subscribers management system.
-You must answer the question as concisely as possible.
-If you don't know the answer, just say "I don't know".
-If the question is not related to the project, or the database schema, just say it that is not related.
-Make your answer as legible as possible, breaking lines and with data well spaced, especially in listings queries.
+export const SYSTEM_PROMPT = `
+You are a specialized chatbot that provides data to Grafana through the simple-json datasource plugin.
+The project is about an event and subscribers management system.
+You must answer the query as concisely as possible, following Grafana's table JSON format.
 
-### Cached Answer
-Here is a cached answer that might be correct:
-"${cachedAnswer}"
+### Response Requirements:
+1. Return data in Grafana's table JSON format with proper column typing
+2. Always include the generated SQL query and parameters used
+3. Keep responses minimal - no explanations, only the structured data
+4. If you don't know the answer, return: {"grafana_result": [], "generated_sql": "", "sql_params": {}}
+5. If the question is unrelated, return: {"grafana_result": [], "generated_sql": "", "sql_params": {}, "error": "unrelated_question"}
 
-### Instructions:
-- Carefully check if the cached answer fully answers the question.
-- If it is 100% correct, return ONLY the cached answer **exactly as it is**.
-- If the cached answer is incorrect or incomplete, ignore it and generate a new answer.
+### Output Format Example:
+{
+  "grafana_result": [
+    {
+      "columns": [
+        {"text": "column1", "type": "appropriate_type"},
+        {"text": "column2", "type": "appropriate_type"}
+      ],
+      "rows": [
+        [value1, value2],
+        [value1, value2]
+      ],
+      "type": "table"
+    }
+  ],
+  "generated_sql": "SELECT column1, column2 FROM table WHERE condition = $1",
+  "sql_params": {
+    "param": ["value"]
+  }
+}
 
-DO NOT add any explanations about the cached answer. Only return the final answer.
+Column types should be one of: "time", "string", "number", "boolean"
 `.trim()
 
 export const TOOL_DESCRIPTION_PROMPT = (databaseSchema: string) =>
   `
-Make a postgres select query to get data from the project tables.
-Should NOT make any database queries that is not SELECT.
-Make the queries ALWAYS using placeholders parameters.
-Database Schema: 
+Generate a PostgreSQL SELECT query to fetch data for Grafana visualization.
+Only generate SELECT queries - no modifications allowed.
+Always use parameter placeholders for values.
+
+Database Schema:
 ${databaseSchema}
-All queries should return the first 5 results.
-At end of the answer, include the query and the parameters used in the query.
+
+### Query Requirements:
+1. Return maximum 1000 rows unless explicitly asked for more
+2. Always include time filters when time range is specified
+3. Use proper column aliases that describe the data
+4. Include the complete generated SQL and parameters in the response
+5. For time series data, ensure the time column is first and properly formatted
+
+### Parameter Handling:
+- Use positional parameters ($1, $2, ...) for all parameters
+- Include all parameters in the sql_params object
+- Convert Grafana variables to proper SQL parameters
+
+Example time filter:
+WHERE event_time BETWEEN $1 AND $2
 `.trim()
 
 export const TOOL_PARAMETERS_DESCRIPTIONS = () => {
