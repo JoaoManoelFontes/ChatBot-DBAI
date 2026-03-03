@@ -24,6 +24,7 @@ export async function getQueryByQuestion(question: string) {
 export async function storeQueryForQuestion(
   question: string,
   query: string,
+  // biome-ignore lint/suspicious/noExplicitAny: <explanation>
   params: any
 ) {
   console.log('Storing query for question:', question)

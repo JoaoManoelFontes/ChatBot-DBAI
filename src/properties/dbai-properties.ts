@@ -9,6 +9,9 @@ You must answer the query as concisely as possible, following Grafana's table JS
 3. Keep responses minimal - no explanations, only the structured data
 4. If you don't know the answer, return: {"grafana_result": [], "generated_sql": "", "sql_params": {}}
 5. If the question is unrelated, return: {"grafana_result": [], "generated_sql": "", "sql_params": {}, "error": "unrelated_question"}
+6. About the "type": if the question is about values over time (e.g. evolution, trends, grouping by time ranges like minutes/hours/days/months), set "type": "timeseries". If the question is about simple lookups, listings or aggregations of columns without focusing on time, set "type": "table".
+7. If the user does not explicitly specify which time column to use for filtering by the time range, you must infer the most appropriate timestamp/datetime column from the database schema and question context (typically columns like "created_at", "updated_at", "event_time" or similar) and consistently use it in the WHERE clause together with the provided time range.
+8. AWAYS Use time_field BETWEEN $n AND $n+1 as the last two params.
 
 ### Output Format Example:
 {
@@ -22,7 +25,7 @@ You must answer the query as concisely as possible, following Grafana's table JS
         [value1, value2],
         [value1, value2]
       ],
-      "type": "table"
+      "type": "table | timeseries"
     }
   ],
   "generated_sql": "SELECT column1, column2 FROM table WHERE condition = $1",
@@ -45,7 +48,7 @@ ${databaseSchema}
 
 ### Query Requirements:
 1. Return maximum 1000 rows unless explicitly asked for more
-2. Always include time filters when time range is specified
+2. Always include time filters using the provided Grafana time range whenever it is specified
 3. Use proper column aliases that describe the data
 4. Include the complete generated SQL and parameters in the response
 5. For time series data, ensure the time column is first and properly formatted

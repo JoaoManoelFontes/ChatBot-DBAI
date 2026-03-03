@@ -11,6 +11,12 @@ export const getDbaiAnswerRoute: FastifyPluginAsyncZod = async app => {
         tags: ['DBAI'],
         body: z.object({
           question: z.string(),
+          timeRange: z
+            .object({
+              from: z.string(),
+              to: z.string(),
+            })
+            .optional(),
         }),
         response: {
           200: z.any(),
@@ -20,6 +26,10 @@ export const getDbaiAnswerRoute: FastifyPluginAsyncZod = async app => {
     async (request, __) => {
       const response = await getDbaiAnswer({
         question: request.body.question,
+        timeRange: {
+          from: request.body.timeRange?.from,
+          to: request.body.timeRange?.to,
+        },
       })
 
       return response

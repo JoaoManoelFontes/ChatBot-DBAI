@@ -10,15 +10,28 @@ import {
   TOOL_DESCRIPTION_PROMPT,
   TOOL_PARAMETERS_DESCRIPTIONS,
 } from '../properties/dbai-properties'
+import type { TimeRange } from '../types/timeRange'
 import { getDatabaseSchemaWithRelations } from '../utils/get-json-db-schema'
 import { formatPgResultToGrafana } from '../utils/pg-to-grafana'
 
 interface getDbaiAnswerParams {
   question: string
+  timeRange?: TimeRange
 }
 
-export async function getDbaiAnswer({ question }: getDbaiAnswerParams) {
+export async function getDbaiAnswer({
+  question,
+  timeRange,
+}: getDbaiAnswerParams) {
   const databaseSchema = JSON.stringify(await getDatabaseSchemaWithRelations())
+
+  if (timeRange?.from && timeRange?.to) {
+    question = `${question}.
+      TimeRange:
+        From: ${timeRange.from}
+        To: ${timeRange.to}
+    `
+  }
 
   const cachedAnswer = await getQueryByQuestion(question)
 
