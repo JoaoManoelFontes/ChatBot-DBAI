@@ -1,0 +1,536 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import Redis from 'ioredis'
+import { openai } from '../ai/model'
+import type { SqlPlan } from './generate-sql-plan'
+
+test('orchestrates generation, backend execution, correction and cache locally', async t => {
+  process.env.DATABASE_URL = 'postgres://test:test@127.0.0.1:1/test'
+  process.env.REDIS_URL = 'redis://127.0.0.1:1'
+  process.env.OPENAI_API_KEY = 'test-not-a-real-key'
+  t.mock.method(Redis.prototype, 'connect', async () => {})
+  const { pg } = await import('../db/pg/pg-client')
+  const { getDbaiAnswer, questionWithTimeRange } = await import(
+    './get-dbai-answer-service'
+  )
+  t.after(() => pg.end({ timeout: 0 }))
+
+  const cache = new Map<string, string>()
+  const reads: string[] = []
+  const writes: unknown[][] = []
+  const renewals: unknown[][] = []
+  t.mock.method(Redis.prototype, 'get', async (key: string) => {
+    reads.push(key)
+    return cache.get(key) ?? null
+  })
+  t.mock.method(Redis.prototype, 'expire', async (...args: unknown[]) => {
+    renewals.push(args)
+    return 1
+  })
+  t.mock.method(
+    Redis.prototype,
+    'set',
+    async (key: string, value: string, ...args: unknown[]) => {
+      writes.push([key, value, ...args])
+      cache.set(key, value)
+      return 'OK'
+    }
+  )
+  t.mock.method(pg, 'unsafe', (() =>
+    Promise.resolve([])) as unknown as typeof pg.unsafe)
+
+  const plan: SqlPlan = {
+    query: 'SELECT $1 AS value',
+    params: ['input'],
+    type: 'timeseries',
+  }
+  let generated: unknown[] = []
+  let failures: unknown[] = []
+  let rows: unknown[][] = [['PRIVATE_DATABASE_VALUE']]
+  let oid = 25
+  const requests: unknown[] = []
+  const executions: { query: string; params: unknown[]; options: unknown }[] =
+    []
+  const transactions: string[] = []
+  const logs: unknown[] = []
+  const log = (details: unknown) => {
+    logs.push(details)
+  }
+  t.mock.method(
+    openai,
+    'doGenerate',
+    async (request: Parameters<typeof openai.doGenerate>[0]) => {
+      requests.push(request)
+      return {
+        text: JSON.stringify(
+          generated.shift() ?? { result: { status: 'plan', plan } }
+        ),
+        finishReason: 'stop',
+        usage: { promptTokens: 1, completionTokens: 1 },
+        rawCall: { rawPrompt: '', rawSettings: {} },
+      }
+    }
+  )
+  t.mock.method(pg, 'begin', (async (
+    mode: string,
+    callback: (sql: unknown) => unknown
+  ) => {
+    transactions.push(mode)
+    return callback({
+      unsafe(query: string, params: unknown[], options: unknown) {
+        executions.push({ query, params, options })
+        return {
+          async values() {
+            const error = failures.shift()
+            if (error) throw error
+            return Object.assign(rows, {
+              columns: [{ name: 'value', type: oid }],
+            })
+          },
+        }
+      },
+    })
+  }) as unknown as typeof pg.begin)
+
+  function reset() {
+    cache.clear()
+    reads.length = 0
+    writes.length = 0
+    renewals.length = 0
+    requests.length = 0
+    executions.length = 0
+    transactions.length = 0
+    logs.length = 0
+    generated = []
+    failures = []
+    rows = [['PRIVATE_DATABASE_VALUE']]
+    oid = 25
+  }
+
+  await t.test(
+    'cache hit and miss use identical envelopes, binding and visualization',
+    async () => {
+      reset()
+      const params = {
+        question: 'Values over time',
+        timeRange: { from: '2026-01-01', to: '2026-02-01' },
+      }
+      const temporalPlan = {
+        ...plan,
+        query:
+          'SELECT $1 AS value WHERE CURRENT_DATE BETWEEN $2::date AND $3::date',
+        params: ['input', params.timeRange.from, params.timeRange.to],
+      }
+      generated = [{ result: { status: 'plan', plan: temporalPlan } }]
+      const miss = await getDbaiAnswer(params, log)
+      const hit = await getDbaiAnswer(params, log)
+      assert.deepEqual(hit, miss)
+      assert.equal(miss.grafana_result[0].type, 'timeseries')
+      assert.equal(requests.length, 1)
+      assert.equal(writes.length, 1)
+      assert.deepEqual(writes[0].slice(2), ['EX', 3600])
+      assert.deepEqual(renewals, [[reads[0], 3600]])
+      assert.deepEqual(transactions, ['read only', 'read only'])
+      assert.deepEqual(executions[0], {
+        query: temporalPlan.query,
+        params: temporalPlan.params,
+        options: { prepare: true, simple: false },
+      })
+      assert.equal(
+        JSON.stringify(requests).includes('PRIVATE_DATABASE_VALUE'),
+        false
+      )
+      assert.ok(JSON.stringify(requests).includes('2026-01-01'))
+      assert.equal(questionWithTimeRange('Q'), 'Q')
+      const changed = await getDbaiAnswer(
+        { ...params, timeRange: { ...params.timeRange, to: '2026-03-01' } },
+        log
+      )
+      assert.equal(reads[2], reads[0])
+      assert.equal(requests.length, 1)
+      assert.equal(writes.length, 1)
+      assert.equal(changed.generated_sql, temporalPlan.query)
+      assert.deepEqual(changed.sql_params.param, [
+        'input',
+        '2026-01-01',
+        '2026-03-01',
+      ])
+      assert.deepEqual(executions[2].params, changed.sql_params.param)
+      const changedFrom = await getDbaiAnswer(
+        {
+          ...params,
+          timeRange: { from: '2025-12-01', to: '2026-04-01' },
+        },
+        log
+      )
+      assert.equal(requests.length, 1)
+      assert.deepEqual(changedFrom.sql_params.param, [
+        'input',
+        '2025-12-01',
+        '2026-04-01',
+      ])
+      const original = await getDbaiAnswer(params, log)
+      assert.deepEqual(original, miss)
+      assert.equal(requests.length, 1)
+
+      await getDbaiAnswer({ question: params.question }, log)
+      assert.notEqual(reads[5], reads[0])
+      assert.equal(requests.length, 2)
+      generated = [{ result: { status: 'plan', plan: temporalPlan } }]
+      await getDbaiAnswer({ ...params, question: 'Another question' }, log)
+      assert.notEqual(reads[6], reads[0])
+      assert.equal(requests.length, 3)
+    }
+  )
+
+  await t.test(
+    'rejects invalid temporal bindings before execution',
+    async () => {
+      const params = {
+        question: 'Q',
+        timeRange: { from: '2026-01-01', to: '2026-02-01' },
+      }
+      for (const values of [
+        [],
+        ['input'],
+        [params.timeRange.to, params.timeRange.from],
+        ['wrong', params.timeRange.to],
+      ]) {
+        reset()
+        generated = [
+          {
+            result: {
+              status: 'plan',
+              plan: {
+                ...plan,
+                query: values.length
+                  ? `SELECT ${values.map((_, index) => `$${index + 1}`).join(', ')}`
+                  : 'SELECT 1 AS value',
+                params: values,
+              },
+            },
+          },
+        ]
+        await assert.rejects(getDbaiAnswer(params, log), {
+          code: 'unsafe_query',
+        })
+        assert.equal(executions.length, 0)
+        assert.equal(writes.length, 0)
+      }
+
+      reset()
+      const temporalPlan = {
+        ...plan,
+        query:
+          'SELECT $1 AS value WHERE CURRENT_DATE BETWEEN $2::date AND $3::date',
+        params: ['input', params.timeRange.from, params.timeRange.to],
+      }
+      generated = [{ result: { status: 'plan', plan: temporalPlan } }]
+      await getDbaiAnswer(params, log)
+      const entry = JSON.parse(cache.get(reads[0]) ?? '')
+      for (const timeRange of [undefined, {}, { from: 'wrong', to: 'wrong' }]) {
+        cache.set(reads[0], JSON.stringify({ ...entry, timeRange }))
+        await assert.rejects(getDbaiAnswer(params, log), {
+          code: 'unsafe_query',
+        })
+      }
+      assert.equal(executions.length, 1)
+      assert.equal(requests.length, 1)
+    }
+  )
+
+  await t.test(
+    'reuses a corrected temporal plan and validates correction bindings',
+    async () => {
+      const params = {
+        question: 'Q',
+        timeRange: { from: '2026-01-01', to: '2026-02-01' },
+      }
+      const temporalPlan = {
+        ...plan,
+        query: 'SELECT $1::date AS value WHERE CURRENT_DATE <= $2::date',
+        params: [params.timeRange.from, params.timeRange.to],
+      }
+      for (const valid of [true, false]) {
+        reset()
+        const corrected = {
+          ...temporalPlan,
+          query:
+            'SELECT $1::date AS value WHERE CURRENT_DATE BETWEEN $1 AND $2',
+          params: valid ? temporalPlan.params : ['wrong', 'wrong'],
+        }
+        generated = [temporalPlan, corrected].map(plan => ({
+          result: { status: 'plan', plan },
+        }))
+        failures = [{ code: '42703' }]
+        if (!valid) {
+          await assert.rejects(getDbaiAnswer(params, log), {
+            code: 'unsafe_query',
+          })
+          assert.equal(executions.length, 1)
+          assert.equal(writes.length, 0)
+          continue
+        }
+        await getDbaiAnswer(params, log)
+        const hit = await getDbaiAnswer(
+          { ...params, timeRange: { ...params.timeRange, to: '2026-03-01' } },
+          log
+        )
+        assert.equal(requests.length, 2)
+        assert.equal(hit.generated_sql, corrected.query)
+        assert.deepEqual(executions[2].params, ['2026-01-01', '2026-03-01'])
+      }
+    }
+  )
+
+  await t.test(
+    'legacy entry is a miss and is replaced after success',
+    async () => {
+      reset()
+      await getDbaiAnswer({ question: 'Q' }, log)
+      cache.set(
+        reads[0],
+        JSON.stringify({ query: plan.query, params: { param: plan.params } })
+      )
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 2)
+      assert.equal(JSON.parse(cache.get(reads[0]) ?? '').type, 'timeseries')
+    }
+  )
+
+  await t.test(
+    'corrects once using sanitized context and caches the executed plan',
+    async () => {
+      reset()
+      const corrected = {
+        ...plan,
+        query: 'SELECT $1::text AS value',
+        params: ['fixed'],
+      }
+      generated = [
+        { result: { status: 'plan', plan } },
+        { result: { status: 'plan', plan: corrected } },
+      ]
+      failures = [
+        {
+          code: '42703',
+          message: 'PRIVATE_ERROR',
+          detail: 'PRIVATE_DETAIL',
+          hint: 'PRIVATE_HINT',
+        },
+      ]
+      const response = await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(response.generated_sql, corrected.query)
+      assert.deepEqual(response.sql_params.param, corrected.params)
+      assert.equal(executions.length, 2)
+      assert.equal(requests.length, 2)
+      assert.equal(writes.length, 1)
+      assert.equal(JSON.parse(String(writes[0][1])).query, corrected.query)
+      const context = JSON.stringify(requests)
+      for (const secret of [
+        'PRIVATE_ERROR',
+        'PRIVATE_DETAIL',
+        'PRIVATE_HINT',
+        'PRIVATE_DATABASE_VALUE',
+      ]) {
+        assert.equal(context.includes(secret), false)
+        assert.equal(JSON.stringify(logs).includes(secret), false)
+      }
+      assert.ok(context.includes('Unknown column reference'))
+    }
+  )
+
+  await t.test(
+    'never corrects security, infrastructure, timeout or unknown errors',
+    async () => {
+      for (const [code, expected] of [
+        ['42501', 'unsafe_query'],
+        ['25006', 'unsafe_query'],
+        ['08006', 'infrastructure_failed'],
+        ['28P01', 'infrastructure_failed'],
+        ['57014', 'infrastructure_failed'],
+        ['57P01', 'infrastructure_failed'],
+        ['UNKNOWN', 'sql_execution_failed'],
+      ]) {
+        reset()
+        failures = [{ code, message: 'PRIVATE_ERROR' }]
+        await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+          code: expected,
+        })
+        assert.equal(requests.length, 1)
+        assert.equal(executions.length, 1)
+        assert.equal(writes.length, 0)
+        assert.equal(JSON.stringify(logs).includes('PRIVATE_ERROR'), false)
+      }
+    }
+  )
+
+  await t.test(
+    'a failed cache hit never invokes the model or regenerates',
+    async () => {
+      reset()
+      await getDbaiAnswer({ question: 'Q' }, log)
+      failures = [{ code: '42703' }]
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'sql_execution_failed',
+      })
+      assert.equal(requests.length, 1)
+      assert.equal(writes.length, 1)
+    }
+  )
+
+  await t.test(
+    'stops after a second SQL failure or invalid correction',
+    async () => {
+      reset()
+      failures = [{ code: '42703' }, { code: '42703' }]
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'sql_execution_failed',
+      })
+      assert.equal(executions.length, 2)
+      assert.equal(requests.length, 2)
+      assert.equal(writes.length, 0)
+      reset()
+      failures = [{ code: '42703' }]
+      generated = [
+        { result: { status: 'plan', plan } },
+        { result: { status: 'plan', plan: { ...plan, params: [{}] } } },
+      ]
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'generation_failed',
+      })
+      assert.equal(executions.length, 1)
+      assert.equal(requests.length, 2)
+      assert.equal(writes.length, 0)
+    }
+  )
+
+  await t.test(
+    'rejects unsafe generated and cached plans before opening a transaction',
+    async () => {
+      reset()
+      generated = [
+        {
+          result: {
+            status: 'plan',
+            plan: { ...plan, query: 'DELETE FROM anything' },
+          },
+        },
+      ]
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'unsafe_query',
+      })
+      assert.equal(transactions.length, 0)
+      assert.equal(writes.length, 0)
+      cache.set(
+        reads[0],
+        JSON.stringify({
+          query: 'SELECT $2',
+          params: { param: ['a'] },
+          type: 'table',
+        })
+      )
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'unsafe_query',
+      })
+      assert.equal(requests.length, 1)
+    }
+  )
+
+  await t.test(
+    'empty result is success; formatting failures never write cache',
+    async () => {
+      reset()
+      rows = []
+      const empty = await getDbaiAnswer({ question: 'Q' }, log)
+      assert.deepEqual(empty.grafana_result[0].rows, [])
+      assert.equal(requests.length, 1)
+      assert.equal(writes.length, 1)
+      reset()
+      // A circular non-scalar cannot be formatted as JSON text.
+      const circular: unknown[] = []
+      circular.push(circular)
+      rows = [[circular]]
+      oid = 3802
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'sql_execution_failed',
+      })
+      assert.equal(writes.length, 0)
+    }
+  )
+  await t.test(
+    'route serializes the approved success/error contracts without listening',
+    async () => {
+      const { fastify } = await import('fastify')
+      const { serializerCompiler, validatorCompiler } = await import(
+        'fastify-type-provider-zod'
+      )
+      const { getDbaiAnswerRoute } = await import(
+        '../routes/get-dbai-answer-route'
+      )
+      const app = fastify()
+      app.setSerializerCompiler(serializerCompiler)
+      app.setValidatorCompiler(validatorCompiler)
+      app.register(getDbaiAnswerRoute)
+      try {
+        reset()
+        const success = await app.inject({
+          method: 'POST',
+          url: '/chat/dbai',
+          payload: { question: 'Q' },
+        })
+        assert.equal(success.statusCode, 200)
+        assert.equal(success.json().generated_sql, plan.query)
+        assert.deepEqual(success.json().sql_params, { param: plan.params })
+        for (const status of [
+          'unrelated_question',
+          'insufficient_information',
+        ]) {
+          reset()
+          generated = [{ result: { status } }]
+          const response = await app.inject({
+            method: 'POST',
+            url: '/chat/dbai',
+            payload: { question: 'Q' },
+          })
+          assert.equal(response.statusCode, 422)
+          assert.deepEqual(response.json(), { error: status })
+        }
+        for (const [code, statusCode, category] of [
+          ['42501', 400, 'unsafe_query'],
+          ['UNKNOWN', 500, 'sql_execution_failed'],
+          ['08006', 503, 'infrastructure_failed'],
+        ] as const) {
+          reset()
+          failures = [{ code, message: 'PRIVATE_ERROR' }]
+          const response = await app.inject({
+            method: 'POST',
+            url: '/chat/dbai',
+            payload: { question: 'Q' },
+          })
+          assert.equal(response.statusCode, statusCode)
+          assert.deepEqual(response.json(), { error: category })
+        }
+        reset()
+        generated = [{}]
+        const invalidGeneration = await app.inject({
+          method: 'POST',
+          url: '/chat/dbai',
+          payload: { question: 'Q' },
+        })
+        assert.equal(invalidGeneration.statusCode, 500)
+        assert.deepEqual(invalidGeneration.json(), {
+          error: 'generation_failed',
+        })
+        const badRequest = await app.inject({
+          method: 'POST',
+          url: '/chat/dbai',
+          payload: {},
+        })
+        assert.equal(badRequest.statusCode, 400)
+      } finally {
+        await app.close()
+      }
+    }
+  )
+})

@@ -1,5 +1,7 @@
 import crypto from 'node:crypto'
 import Redis from 'ioredis'
+import type { SqlPlan } from '../../services/generate-sql-plan'
+import type { TimeRange } from '../../types/timeRange'
 
 const redis = new Redis()
 
@@ -15,7 +17,9 @@ export async function getQueryByQuestion(question: string) {
 
   if (cached) {
     await redis.expire(key, 3600)
-    return JSON.parse(cached)
+    const entry: unknown = JSON.parse(cached)
+    if (!entry || typeof entry !== 'object' || !('type' in entry)) return null
+    return entry
   }
 
   return null
@@ -24,12 +28,11 @@ export async function getQueryByQuestion(question: string) {
 export async function storeQueryForQuestion(
   question: string,
   query: string,
-  // biome-ignore lint/suspicious/noExplicitAny: <explanation>
-  params: any
+  params: { param: SqlPlan['params'] },
+  type: SqlPlan['type'],
+  timeRange?: TimeRange
 ) {
-  console.log('Storing query for question:', question)
-
   const key = getQuestionKey(question)
-  const value = JSON.stringify({ query, params })
+  const value = JSON.stringify({ query, params, type, timeRange })
   await redis.set(key, value, 'EX', 3600) // TTL de 1h
 }

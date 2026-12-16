@@ -1,96 +1,166 @@
-import { generateText, tool } from 'ai'
-import z from 'zod'
-import { openai } from '../ai/model'
-import { pg } from '../db/pg/pg-client'
-import { storeQueryForQuestion } from '../db/redis/redis-client'
-import { getQueryByQuestion } from '../db/redis/redis-client'
-import { isSafeQuery } from '../db/utils/verify-ai-query'
 import {
-  SYSTEM_PROMPT,
-  TOOL_DESCRIPTION_PROMPT,
-  TOOL_PARAMETERS_DESCRIPTIONS,
-} from '../properties/dbai-properties'
+  getQueryByQuestion,
+  storeQueryForQuestion,
+} from '../db/redis/redis-client'
+import {
+  correctableSqlErrors,
+  executeSqlPlan,
+} from '../db/utils/execute-sql-plan'
+import { validateSqlPlan } from '../db/utils/verify-ai-query'
 import type { TimeRange } from '../types/timeRange'
 import { getDatabaseSchemaWithRelations } from '../utils/get-json-db-schema'
-import { formatPgResultToGrafana } from '../utils/pg-to-grafana'
+import { answerSchema, formatPgResultToGrafana } from '../utils/pg-to-grafana'
+import { DbaiError, databaseCode, executionError } from './dbai-error'
+import { type SqlPlan, generateSqlPlan } from './generate-sql-plan'
 
-interface getDbaiAnswerParams {
+interface GetDbaiAnswerParams {
   question: string
   timeRange?: TimeRange
 }
 
-export async function getDbaiAnswer({
-  question,
-  timeRange,
-}: getDbaiAnswerParams) {
-  const databaseSchema = JSON.stringify(await getDatabaseSchemaWithRelations())
+type FailureLog = (details: {
+  stage: string
+  category: string
+  technicalCode?: string
+}) => void
 
+export function questionWithTimeRange(question: string, timeRange?: TimeRange) {
   if (timeRange?.from && timeRange?.to) {
-    question = `${question}.
+    return `${question}.
       TimeRange:
         From: ${timeRange.from}
         To: ${timeRange.to}
     `
   }
+  return question
+}
 
-  const cachedAnswer = await getQueryByQuestion(question)
-
-  if (cachedAnswer) {
-    if (!isSafeQuery(cachedAnswer.query)) {
-      return JSON.stringify({ error: 'Unsafe query' })
-    }
-
-    try {
-      const pgResult = await pg.unsafe(
-        cachedAnswer.query,
-        cachedAnswer.params.param
-      )
-      const grafanaResult = formatPgResultToGrafana(pgResult)
-      return grafanaResult
-    } catch (error) {
-      return JSON.stringify({ error: error.message })
-    }
+function bindTimeRange(
+  plan: SqlPlan,
+  timeRange: TimeRange | undefined,
+  previousRange: unknown
+) {
+  if (!timeRange?.from || !timeRange.to) return plan
+  const offset = plan.params.length - 2
+  if (
+    offset < 0 ||
+    !previousRange ||
+    typeof previousRange !== 'object' ||
+    !('from' in previousRange) ||
+    !('to' in previousRange) ||
+    typeof previousRange.from !== 'string' ||
+    typeof previousRange.to !== 'string' ||
+    plan.params[offset] !== previousRange.from ||
+    plan.params[offset + 1] !== previousRange.to
+  ) {
+    throw new DbaiError('unsafe_query')
   }
-
-  const answer = await generateText({
-    model: openai,
-    prompt: question,
-    tools: {
-      postgres: tool({
-        description: TOOL_DESCRIPTION_PROMPT(databaseSchema),
-        parameters: z.object({
-          query: z.string().describe(TOOL_PARAMETERS_DESCRIPTIONS().query),
-          params: z
-            .array(z.string())
-            .optional()
-            .describe(TOOL_PARAMETERS_DESCRIPTIONS().params),
-        }),
-        execute: async ({ query, params }) => {
-          if (!isSafeQuery(query)) {
-            return JSON.stringify({ error: 'Unsafe query' })
-          }
-          try {
-            const result = await pg.unsafe(query, params)
-            return result
-          } catch (error) {
-            return JSON.stringify({ error: error.message })
-          }
-        },
-      }),
-    },
-    maxSteps: 3,
-    system: SYSTEM_PROMPT,
+  return validateSqlPlan({
+    ...plan,
+    params: [...plan.params.slice(0, offset), timeRange.from, timeRange.to],
   })
+}
 
-  const jsonAnswer = JSON.parse(answer.text)
+export async function getDbaiAnswer(
+  { question, timeRange }: GetDbaiAnswerParams,
+  logFailure: FailureLog = details => console.error('DBAI failure', details)
+) {
+  let stage = 'schema'
+  try {
+    const databaseSchema = JSON.stringify(
+      await getDatabaseSchemaWithRelations()
+    )
+    const cacheQuestion =
+      timeRange?.from && timeRange.to
+        ? JSON.stringify([question.trim(), 'timeRange:v1'])
+        : question
+    question = questionWithTimeRange(question, timeRange)
+    stage = 'cache_read'
+    const cached = await getQueryByQuestion(cacheQuestion)
+    stage = cached ? 'cache_validation' : 'generation'
+    let plan = cached
+      ? validateSqlPlan({
+          query: 'query' in cached ? cached.query : undefined,
+          params:
+            'params' in cached &&
+            cached.params &&
+            typeof cached.params === 'object' &&
+            'param' in cached.params
+              ? cached.params.param
+              : undefined,
+          type: cached.type,
+        })
+      : await generateSqlPlan(question, databaseSchema)
 
-  queueMicrotask(() => {
-    storeQueryForQuestion(
-      question,
-      jsonAnswer.generated_sql,
-      jsonAnswer.sql_params
-    ).catch(err => console.error('Failed to store FAQ in cache:', err))
-  })
+    plan = bindTimeRange(
+      plan,
+      timeRange,
+      cached
+        ? 'timeRange' in cached
+          ? cached.timeRange
+          : undefined
+        : timeRange
+    )
 
-  return jsonAnswer.grafana_result
+    stage = 'execution'
+    let result: Awaited<ReturnType<typeof executeSqlPlan>>
+    try {
+      result = await executeSqlPlan(plan)
+    } catch (error) {
+      const code = databaseCode(error)
+      const category = code ? correctableSqlErrors[code] : undefined
+      if (cached || !category) throw executionError(error)
+      logFailure({ stage, category: 'correctable_sql', technicalCode: code })
+      stage = 'correction_generation'
+      plan = await generateSqlPlan(question, databaseSchema, { plan, category })
+      plan = bindTimeRange(plan, timeRange, timeRange)
+      stage = 'correction_execution'
+      try {
+        result = await executeSqlPlan(plan)
+      } catch (error) {
+        throw executionError(error)
+      }
+    }
+
+    stage = 'formatting'
+    const response = answerSchema.parse({
+      grafana_result: [formatPgResultToGrafana(result, plan.type)],
+      generated_sql: plan.query,
+      sql_params: { param: plan.params },
+    })
+    if (!cached) {
+      queueMicrotask(() => {
+        storeQueryForQuestion(
+          cacheQuestion,
+          plan.query,
+          { param: plan.params },
+          plan.type,
+          timeRange?.from && timeRange.to ? timeRange : undefined
+        ).catch(error =>
+          logFailure({
+            stage: 'cache_write',
+            category: 'infrastructure_failed',
+            technicalCode: databaseCode(error),
+          })
+        )
+      })
+    }
+    return response
+  } catch (error) {
+    const failure =
+      error instanceof DbaiError
+        ? error
+        : new DbaiError(
+            stage === 'formatting'
+              ? 'sql_execution_failed'
+              : 'infrastructure_failed',
+            { cause: error }
+          )
+    logFailure({
+      stage,
+      category: failure.code,
+      technicalCode: databaseCode(failure.cause ?? error),
+    })
+    throw failure
+  }
 }
