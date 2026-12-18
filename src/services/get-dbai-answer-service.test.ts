@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import Redis from 'ioredis'
 import { openai } from '../ai/model'
+import { composeSchema, physicalChecksum } from '../utils/normalize-schema'
 import type { SqlPlan } from './generate-sql-plan'
 
 test('orchestrates generation, backend execution, correction and cache locally', async t => {
@@ -10,16 +11,37 @@ test('orchestrates generation, backend execution, correction and cache locally',
   process.env.OPENAI_API_KEY = 'test-not-a-real-key'
   t.mock.method(Redis.prototype, 'connect', async () => {})
   const { pg } = await import('../db/pg/pg-client')
+  const { redis } = await import('../db/redis/redis-client')
+  const { registryKey } = await import('../db/redis/schema-registry')
   const { getDbaiAnswer, questionWithTimeRange } = await import(
     './get-dbai-answer-service'
   )
   t.after(() => pg.end({ timeout: 0 }))
+  t.after(() => redis.disconnect())
+
+  const physical = { schema: [], relations: [] }
+  const metadata = { tables: [] }
+  const initialRegistry = {
+    physicalSchema: physical,
+    metadata,
+    invalidMetadata: [],
+    effectiveSchema: composeSchema(physical, metadata),
+    physicalChecksum: physicalChecksum(physical),
+    version: 1,
+    revision: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    lastSyncedAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  }
+  let registry: string | null = JSON.stringify(initialRegistry)
+  let onGeneration = () => {}
 
   const cache = new Map<string, string>()
   const reads: string[] = []
   const writes: unknown[][] = []
   const renewals: unknown[][] = []
   t.mock.method(Redis.prototype, 'get', async (key: string) => {
+    if (key === registryKey) return registry
     reads.push(key)
     return cache.get(key) ?? null
   })
@@ -36,8 +58,9 @@ test('orchestrates generation, backend execution, correction and cache locally',
       return 'OK'
     }
   )
-  t.mock.method(pg, 'unsafe', (() =>
-    Promise.resolve([])) as unknown as typeof pg.unsafe)
+  t.mock.method(pg, 'unsafe', (() => {
+    throw new Error('Questions must not introspect')
+  }) as unknown as typeof pg.unsafe)
 
   const plan: SqlPlan = {
     query: 'SELECT $1 AS value',
@@ -61,6 +84,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
     'doGenerate',
     async (request: Parameters<typeof openai.doGenerate>[0]) => {
       requests.push(request)
+      onGeneration()
       return {
         text: JSON.stringify(
           generated.shift() ?? { result: { status: 'plan', plan } }
@@ -93,6 +117,8 @@ test('orchestrates generation, backend execution, correction and cache locally',
   }) as unknown as typeof pg.begin)
 
   function reset() {
+    registry = JSON.stringify(initialRegistry)
+    onGeneration = () => {}
     cache.clear()
     reads.length = 0
     writes.length = 0
@@ -236,6 +262,89 @@ test('orchestrates generation, backend execution, correction and cache locally',
       }
       assert.equal(executions.length, 1)
       assert.equal(requests.length, 1)
+    }
+  )
+
+  await t.test(
+    'requires a valid registry before cache or model access',
+    async () => {
+      for (const value of [null, '{}', '{invalid']) {
+        reset()
+        registry = value
+        await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+          code: 'infrastructure_failed',
+        })
+        assert.equal(requests.length, 0)
+        assert.equal(executions.length, 0)
+        assert.equal(reads.length, 0)
+      }
+      reset()
+      const getMock = t.mock.method(redis, 'get', async () => {
+        throw new Error('Unavailable')
+      })
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'infrastructure_failed',
+      })
+      assert.equal(requests.length, 0)
+      assert.equal(executions.length, 0)
+      getMock.mock.restore()
+    }
+  )
+
+  await t.test(
+    'incompatible and legacy entries are misses without TTL renewal',
+    async () => {
+      reset()
+      await getDbaiAnswer({ question: 'Q' }, log)
+      const key = reads[0]
+      const valid = JSON.parse(cache.get(key) ?? '')
+      for (const patch of [
+        { schemaVersion: undefined },
+        { registryCreatedAt: undefined },
+        { schemaVersion: 99 },
+        { registryCreatedAt: 'another' },
+        { query: undefined },
+        { params: undefined },
+        { type: undefined },
+      ]) {
+        cache.set(key, JSON.stringify({ ...valid, ...patch }))
+        await getDbaiAnswer({ question: 'Q' }, log)
+        assert.equal(renewals.length, 0)
+      }
+      const previousRequests = requests.length
+      registry = JSON.stringify({ ...initialRegistry, version: 2, revision: 2 })
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.notEqual(reads.at(-1), key)
+      registry = JSON.stringify({
+        ...initialRegistry,
+        createdAt: '2026-02-01T00:00:00.000Z',
+      })
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.notEqual(reads.at(-1), key)
+      assert.equal(requests.length, previousRequests + 2)
+      assert.equal(cache.has(key), true)
+    }
+  )
+
+  await t.test(
+    'generation, correction and late publication retain the captured identity',
+    async () => {
+      reset()
+      onGeneration = () => {
+        registry = JSON.stringify({
+          ...initialRegistry,
+          version: 2,
+          revision: 2,
+        })
+      }
+      failures = [{ code: '42703' }]
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 2)
+      assert.equal(JSON.parse(String(writes[0][1])).schemaVersion, 1)
+      assert.ok(String(writes[0][0]).includes(':v1:'))
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 3)
+      assert.equal(JSON.parse(String(writes[1][1])).schemaVersion, 2)
     }
   )
 
@@ -428,6 +537,8 @@ test('orchestrates generation, backend execution, correction and cache locally',
           query: 'SELECT $2',
           params: { param: ['a'] },
           type: 'table',
+          schemaVersion: initialRegistry.version,
+          registryCreatedAt: initialRegistry.createdAt,
         })
       )
       await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {

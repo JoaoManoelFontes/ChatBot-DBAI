@@ -7,11 +7,15 @@ import {
   serializerCompiler,
   validatorCompiler,
 } from 'fastify-type-provider-zod'
+import { pg } from './db/pg/pg-client'
+import { redis } from './db/redis/redis-client'
 import { env } from './env'
 import { getDbaiAnswerRoute } from './routes/get-dbai-answer-route'
 import { getPostgresSchema } from './routes/get-pg-schema'
+import { schemaManagementRoute } from './routes/schema-management-route'
+import { startSchemaSynchronization } from './services/schema-management-service'
 
-const app = fastify()
+const app = fastify({ logger: true, disableRequestLogging: true })
 
 app.setSerializerCompiler(serializerCompiler)
 app.setValidatorCompiler(validatorCompiler)
@@ -34,6 +38,20 @@ app.register(fastifySwaggerUi, {
 app.register(getDbaiAnswerRoute)
 
 app.register(getPostgresSchema)
+app.register(schemaManagementRoute)
+
+let stopSchemaSynchronization = () => {}
+app.addHook('onReady', async () => {
+  stopSchemaSynchronization = await startSchemaSynchronization(
+    env.SCHEMA_SYNC_INTERVAL_SECONDS,
+    app.log
+  )
+})
+app.addHook('onClose', async () => {
+  stopSchemaSynchronization()
+  redis.disconnect()
+  await pg.end({ timeout: 5 })
+})
 
 app.listen({ port: env.PORT }).then(() => {
   console.log('HTTP server running!')

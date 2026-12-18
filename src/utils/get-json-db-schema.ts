@@ -1,6 +1,8 @@
 import { pg } from '../db/pg/pg-client'
 
-export async function getDatabaseSchemaWithRelations() {
+export async function getDatabaseSchemaWithRelations(
+  executor: Pick<typeof pg, 'unsafe'> = pg
+) {
   const columnQuery = `
     SELECT 
       cols.table_name,
@@ -71,9 +73,9 @@ export async function getDatabaseSchemaWithRelations() {
 
   const [columnsResult, relationsResult, constraintsResult] = await Promise.all(
     [
-      pg.unsafe(columnQuery),
-      pg.unsafe(relationQuery),
-      pg.unsafe(constraintQuery),
+      executor.unsafe(columnQuery),
+      executor.unsafe(relationQuery),
+      executor.unsafe(constraintQuery),
     ]
   )
 

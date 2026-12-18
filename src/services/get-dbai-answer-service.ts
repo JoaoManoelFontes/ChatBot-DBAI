@@ -2,13 +2,13 @@ import {
   getQueryByQuestion,
   storeQueryForQuestion,
 } from '../db/redis/redis-client'
+import { requireSchemaRegistry } from '../db/redis/schema-registry'
 import {
   correctableSqlErrors,
   executeSqlPlan,
 } from '../db/utils/execute-sql-plan'
 import { validateSqlPlan } from '../db/utils/verify-ai-query'
 import type { TimeRange } from '../types/timeRange'
-import { getDatabaseSchemaWithRelations } from '../utils/get-json-db-schema'
 import { answerSchema, formatPgResultToGrafana } from '../utils/pg-to-grafana'
 import { DbaiError, databaseCode, executionError } from './dbai-error'
 import { type SqlPlan, generateSqlPlan } from './generate-sql-plan'
@@ -67,16 +67,19 @@ export async function getDbaiAnswer(
 ) {
   let stage = 'schema'
   try {
-    const databaseSchema = JSON.stringify(
-      await getDatabaseSchemaWithRelations()
-    )
+    const registry = await requireSchemaRegistry()
+    const identity = {
+      createdAt: registry.createdAt,
+      version: registry.version,
+    }
+    const databaseSchema = JSON.stringify(registry.effectiveSchema)
     const cacheQuestion =
       timeRange?.from && timeRange.to
         ? JSON.stringify([question.trim(), 'timeRange:v1'])
         : question
     question = questionWithTimeRange(question, timeRange)
     stage = 'cache_read'
-    const cached = await getQueryByQuestion(cacheQuestion)
+    const cached = await getQueryByQuestion(cacheQuestion, identity)
     stage = cached ? 'cache_validation' : 'generation'
     let plan = cached
       ? validateSqlPlan({
@@ -135,6 +138,7 @@ export async function getDbaiAnswer(
           plan.query,
           { param: plan.params },
           plan.type,
+          identity,
           timeRange?.from && timeRange.to ? timeRange : undefined
         ).catch(error =>
           logFailure({

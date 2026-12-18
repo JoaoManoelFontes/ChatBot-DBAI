@@ -9,6 +9,11 @@ const envSchema = z.object({
 
   // Redis
   REDIS_URL: z.string().url(),
+  SCHEMA_SYNC_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .default(0),
 
   // OPENAI
   OPENAI_API_KEY: z.string(),

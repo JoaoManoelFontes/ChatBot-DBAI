@@ -12,6 +12,10 @@ services:
   dbai-redis:
     image: redis/redis-stack-server:latest
     container_name: dbai-redis
+    environment:
+      - REDIS_ARGS=--appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
     ports:
       - 6379:6379
   grafana:
@@ -23,5 +27,6 @@ services:
       - grafana_data:/var/lib/grafana
 
 volumes:
+  redis_data:
   grafana_data:
 

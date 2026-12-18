@@ -1,0 +1,461 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { fastify } from 'fastify'
+import {
+  serializerCompiler,
+  validatorCompiler,
+} from 'fastify-type-provider-zod'
+import Redis from 'ioredis'
+import type { PhysicalSchema } from '../utils/normalize-schema'
+
+test('schema service, routes and lifecycle preserve complete registry states', async t => {
+  process.env.DATABASE_URL = 'postgres://test:test@127.0.0.1:1/test'
+  process.env.REDIS_URL = 'redis://127.0.0.1:1'
+  process.env.OPENAI_API_KEY = 'test-not-a-real-key'
+  t.mock.method(Redis.prototype, 'connect', async () => {})
+  const { pg } = await import('../db/pg/pg-client')
+  const { redis } = await import('../db/redis/redis-client')
+  const { registryKey, readSchemaRegistry, requireSchemaRegistry } =
+    await import('../db/redis/schema-registry')
+  const {
+    synchronizeSchema,
+    replaceSchemaMetadata,
+    startSchemaSynchronization,
+  } = await import('./schema-management-service')
+  const { schemaManagementRoute } = await import(
+    '../routes/schema-management-route'
+  )
+  const { getPostgresSchema } = await import('../routes/get-pg-schema')
+  t.after(() => redis.disconnect())
+  t.after(() => pg.end({ timeout: 0 }))
+  let stored: string | null = null
+  let readError = false
+  let captureError = false
+  let writeMode: 'ok' | 'reject' | 'timeout' | 'conflict' = 'ok'
+  let captures = 0
+  let captureGate: Promise<void> | undefined
+  let beforePublish: (() => Promise<void>) | undefined
+  const logs: unknown[] = []
+  const logger = {
+    info: (entry: unknown) => logs.push(entry),
+    error: (entry: unknown) => logs.push(entry),
+  }
+  let physical: PhysicalSchema = {
+    schema: [
+      {
+        schemaName: 'public',
+        name: 'events',
+        description: 'PRIVATE_DESCRIPTION',
+        columns: [
+          {
+            name: 'at',
+            type: 'date',
+            dataType: 'date',
+            description: null,
+            null: false,
+            default: null,
+            primary: false,
+            unique: false,
+          },
+        ],
+      },
+    ],
+    relations: [],
+  }
+  t.mock.method(Redis.prototype, 'get', async (key: string) => {
+    assert.equal(key, registryKey)
+    if (readError) throw new Error('PRIVATE_CONNECTION')
+    return stored
+  })
+  t.mock.method(
+    Redis.prototype,
+    'eval',
+    async (
+      _script: string,
+      _count: number,
+      key: string,
+      revision: string,
+      createdAt: string,
+      value: string
+    ) => {
+      assert.equal(key, registryKey)
+      const callback = beforePublish
+      beforePublish = undefined
+      await callback?.()
+      if (writeMode === 'reject') throw new Error('PRIVATE_DISK_ERROR')
+      if (writeMode === 'conflict') return 0
+      const current = stored ? JSON.parse(stored) : null
+      if (
+        current
+          ? String(current.revision) !== revision ||
+            current.createdAt !== createdAt
+          : revision !== ''
+      )
+        return 0
+      stored = String(value)
+      if (writeMode === 'timeout')
+        throw new Error('PRIVATE_TIMEOUT_AFTER_COMMIT')
+      return 1
+    }
+  )
+  t.mock.method(pg, 'begin', (async (
+    mode: string,
+    callback: (sql: unknown) => Promise<unknown>
+  ) => {
+    captures++
+    await captureGate
+    assert.equal(mode, 'isolation level repeatable read read only')
+    if (captureError) throw new Error('PRIVATE_DATABASE_ERROR')
+    let queryIndex = 0
+    const rows = [
+      physical.schema.flatMap(table =>
+        table.columns.map(column => ({
+          table_name: table.name,
+          table_schema: table.schemaName,
+          table_description: table.description,
+          column_name: column.name,
+          data_type: column.type,
+          detailed_data_type: column.dataType,
+          column_description: column.description,
+          is_nullable: column.null ? 'YES' : 'NO',
+          column_default: column.default,
+        }))
+      ),
+      [],
+      [],
+    ]
+    return callback({ unsafe: async () => rows[queryIndex++] })
+  }) as unknown as typeof pg.begin)
+
+  const app = fastify()
+  app.setSerializerCompiler(serializerCompiler)
+  app.setValidatorCompiler(validatorCompiler)
+  app.register(schemaManagementRoute)
+  app.register(getPostgresSchema)
+  t.after(() => app.close())
+
+  await t.test(
+    'creates, preserves no-op timestamps and separates comments from checksum',
+    async () => {
+      const initial = await synchronizeSchema('manual', logger)
+      assert.equal(initial.registry.version, 1)
+      assert.equal(initial.registry.revision, 1)
+      const bytes = stored
+      assert.equal((await synchronizeSchema('manual', logger)).changed, false)
+      assert.equal(stored, bytes)
+      const changed = await replaceSchemaMetadata(1, {
+        tables: [
+          {
+            name: 'events',
+            schemaName: 'public',
+            description: '',
+            time_column: 'at',
+            columns: [{ name: 'at', description: 'Custom' }],
+          },
+        ],
+      })
+      assert.equal(changed.version, 2)
+      assert.equal(changed.physicalChecksum, initial.registry.physicalChecksum)
+      assert.equal(changed.lastSyncedAt, initial.registry.lastSyncedAt)
+      const configuredBytes = stored
+      assert.equal((await synchronizeSchema('manual', logger)).changed, false)
+      assert.equal(stored, configuredBytes)
+      assert.equal(
+        (await replaceSchemaMetadata(2, changed.metadata)).revision,
+        2
+      )
+      physical.schema[0].description = 'New PG comment'
+      const masked = await synchronizeSchema('manual', logger)
+      assert.equal(masked.registry.version, 2)
+      assert.equal(masked.registry.revision, 3)
+      const cleared = await replaceSchemaMetadata(3, { tables: [] })
+      assert.equal(
+        cleared.effectiveSchema.schema[0].description,
+        'New PG comment'
+      )
+      assert.equal(cleared.version, 3)
+      physical.schema[0].description = 'Another comment'
+      const unmasked = await synchronizeSchema('manual', logger)
+      assert.equal(unmasked.registry.version, 4)
+      assert.equal(
+        unmasked.registry.physicalChecksum,
+        initial.registry.physicalChecksum
+      )
+    }
+  )
+
+  await t.test(
+    'routes validate bodies, references, revisions and keep physical read envelope',
+    async () => {
+      const baseline = stored
+      const current = await requireSchemaRegistry()
+      for (const metadata of [
+        { tables: [{ schemaName: 'public', name: 'missing', columns: [] }] },
+        {
+          tables: [
+            {
+              schemaName: 'public',
+              name: 'events',
+              time_column: 'missing',
+              columns: [],
+            },
+          ],
+        },
+        {
+          tables: [
+            {
+              schemaName: 'public',
+              name: 'events',
+              columns: [{ name: 'missing', description: '' }],
+            },
+          ],
+        },
+      ]) {
+        const response = await app.inject({
+          method: 'PUT',
+          url: '/schema/metadata',
+          payload: { expectedRevision: current.revision, metadata },
+        })
+        assert.equal(response.statusCode, 422)
+        assert.equal(stored, baseline)
+      }
+      for (const metadata of [
+        { tables: [], extra: true },
+        {
+          tables: Array(2).fill({
+            schemaName: 'public',
+            name: 'events',
+            columns: [],
+          }),
+        },
+        {
+          tables: [
+            {
+              schemaName: 'public',
+              name: 'events',
+              columns: Array(2).fill({ name: 'at', description: '' }),
+            },
+          ],
+        },
+      ]) {
+        const response = await app.inject({
+          method: 'PUT',
+          url: '/schema/metadata',
+          payload: { expectedRevision: current.revision, metadata },
+        })
+        assert.equal(response.statusCode, 400)
+      }
+      const conflict = await app.inject({
+        method: 'PUT',
+        url: '/schema/metadata',
+        payload: { expectedRevision: 1, metadata: { tables: [] } },
+      })
+      assert.equal(conflict.statusCode, 409)
+      const count = captures
+      for (const url of ['/schema', '/schema/metadata', '/pg/schema']) {
+        const response = await app.inject(url)
+        assert.equal(response.statusCode, 200)
+        if (url === '/pg/schema')
+          assert.deepEqual(response.json(), current.physicalSchema)
+      }
+      assert.equal(captures, count)
+      const manual = await app.inject({ method: 'POST', url: '/schema/sync' })
+      assert.equal(manual.statusCode, 200)
+      assert.equal(manual.json().changed, false)
+      const body = await app.inject({
+        method: 'POST',
+        url: '/schema/sync',
+        payload: {},
+      })
+      assert.equal(body.statusCode, 400)
+    }
+  )
+
+  await t.test(
+    'retains invalid settings without reactivation and clears them on full PUT',
+    async () => {
+      const previous = await requireSchemaRegistry()
+      await replaceSchemaMetadata(previous.revision, {
+        tables: [
+          {
+            name: 'events',
+            schemaName: 'public',
+            time_column: 'at',
+            columns: [{ name: 'at', description: 'Retained description' }],
+          },
+        ],
+      })
+      physical.schema[0].columns[0].type = 'text'
+      physical.schema[0].columns[0].dataType = 'text'
+      const invalid = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(invalid.invalidMetadata[0].reason, 'invalid_temporal_type')
+      assert.equal(invalid.metadata.tables[0].columns.length, 1)
+      physical.schema[0].columns[0].type = 'date'
+      physical.schema[0].columns[0].dataType = 'date'
+      const restored = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(restored.effectiveSchema.schema[0].time_column, undefined)
+      assert.equal(restored.invalidMetadata.length, 1)
+      const reactivated = await replaceSchemaMetadata(restored.revision, {
+        tables: [
+          {
+            name: 'events',
+            schemaName: 'public',
+            time_column: 'at',
+            columns: [],
+          },
+        ],
+      })
+      assert.equal(reactivated.invalidMetadata.length, 0)
+      physical = { schema: [], relations: [] }
+      const removed = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(removed.invalidMetadata.length, 1)
+      const cleared = await replaceSchemaMetadata(removed.revision, {
+        tables: [],
+      })
+      assert.equal(cleared.invalidMetadata.length, 0)
+      assert.equal(cleared.version, removed.version)
+      assert.equal(cleared.revision, removed.revision + 1)
+    }
+  )
+
+  await t.test(
+    'CAS conflicts recapture and never overwrite competing PUTs',
+    async () => {
+      physical.schema = [
+        {
+          name: 'events',
+          schemaName: 'public',
+          description: null,
+          columns: [
+            {
+              name: 'at',
+              type: 'date',
+              dataType: 'date',
+              description: null,
+              null: true,
+              default: null,
+              primary: false,
+              unique: false,
+            },
+          ],
+        },
+      ]
+      await synchronizeSchema('manual', logger)
+      const current = await requireSchemaRegistry()
+      physical.schema[0].description = 'Changed during capture'
+      beforePublish = async () => {
+        await replaceSchemaMetadata(current.revision, {
+          tables: [
+            {
+              name: 'events',
+              schemaName: 'public',
+              description: 'Concurrent override',
+              columns: [],
+            },
+          ],
+        })
+      }
+      const count = captures
+      const result = await synchronizeSchema('manual', logger)
+      assert.equal(captures, count + 2)
+      assert.equal(
+        result.registry.effectiveSchema.schema[0].description,
+        'Concurrent override'
+      )
+      const before = stored
+      physical.schema[0].description = 'Force write'
+      writeMode = 'conflict'
+      const start = captures
+      await assert.rejects(synchronizeSchema('manual', logger), {
+        statusCode: 409,
+      })
+      assert.equal(captures, start + 3)
+      assert.equal(stored, before)
+      writeMode = 'ok'
+    }
+  )
+
+  await t.test(
+    'failures preserve registry; uncertain commits are idempotent on explicit retry',
+    async () => {
+      let current = await requireSchemaRegistry()
+      const before = stored
+      captureError = true
+      const response = await app.inject({ method: 'POST', url: '/schema/sync' })
+      assert.equal(response.statusCode, 503)
+      assert.equal(stored, before)
+      captureError = false
+      writeMode = 'reject'
+      await assert.rejects(
+        replaceSchemaMetadata(current.revision, { tables: [] })
+      )
+      assert.equal(stored, before)
+      writeMode = 'timeout'
+      await assert.rejects(
+        replaceSchemaMetadata(current.revision, { tables: [] })
+      )
+      writeMode = 'ok'
+      current = await requireSchemaRegistry()
+      const committed = stored
+      const retried = await replaceSchemaMetadata(current.revision, {
+        tables: [],
+      })
+      assert.equal(retried.version, current.version)
+      assert.equal(stored, committed)
+      for (const value of [null, '{}', '{invalid']) {
+        stored = value
+        for (const url of ['/schema', '/schema/metadata', '/pg/schema']) {
+          assert.equal((await app.inject(url)).statusCode, 503)
+        }
+      }
+      stored = committed
+      readError = true
+      assert.equal((await app.inject('/schema')).statusCode, 503)
+      readError = false
+      assert.equal(JSON.stringify(logs).includes('PRIVATE_'), false)
+      assert.ok(logs.some(entry => JSON.stringify(entry).includes('unchanged')))
+    }
+  )
+
+  await t.test(
+    'startup degrades gracefully; timer is disabled, serial and cancellable',
+    async () => {
+      captureError = true
+      const count = captures
+      const stopDisabled = await startSchemaSynchronization(0, logger)
+      assert.equal(captures, count + 1)
+      stopDisabled()
+      assert.ok(await readSchemaRegistry())
+      stored = null
+      const stopMissing = await startSchemaSynchronization(0, logger)
+      stopMissing()
+      assert.equal((await app.inject('/schema')).statusCode, 503)
+      readError = true
+      const stopUnavailable = await startSchemaSynchronization(0, logger)
+      stopUnavailable()
+      readError = false
+      captureError = false
+      await synchronizeSchema('manual', logger)
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const before = captures
+      const stop = await startSchemaSynchronization(1, logger)
+      assert.equal(captures, before + 1)
+      let releaseCapture = () => {}
+      captureGate = new Promise<void>(resolve => {
+        releaseCapture = resolve
+      })
+      t.mock.timers.tick(1000)
+      for (let i = 0; i < 30; i++) await Promise.resolve()
+      assert.equal(captures, before + 2)
+      t.mock.timers.tick(10000)
+      assert.equal(captures, before + 2)
+      stop()
+      releaseCapture()
+      captureGate = undefined
+      for (let i = 0; i < 30; i++) await Promise.resolve()
+      t.mock.timers.tick(10000)
+      assert.equal(captures, before + 2)
+      t.mock.timers.reset()
+    }
+  )
+})

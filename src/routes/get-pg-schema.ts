@@ -1,6 +1,6 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod'
 import { z } from 'zod'
-import { getDatabaseSchemaWithRelations } from '../utils/get-json-db-schema'
+import { requireSchemaRegistry } from '../db/redis/schema-registry'
 
 export const getPostgresSchema: FastifyPluginAsyncZod = async app => {
   app.get(
@@ -11,13 +11,16 @@ export const getPostgresSchema: FastifyPluginAsyncZod = async app => {
         tags: ['Schema'],
         response: {
           200: z.any(),
+          503: z.object({ error: z.literal('infrastructure_failed') }),
         },
       },
     },
-    async (request, __) => {
-      const response = await getDatabaseSchemaWithRelations()
-
-      return response
+    async (_request, reply) => {
+      try {
+        return (await requireSchemaRegistry()).physicalSchema
+      } catch {
+        return reply.code(503).send({ error: 'infrastructure_failed' })
+      }
     }
   )
 }
