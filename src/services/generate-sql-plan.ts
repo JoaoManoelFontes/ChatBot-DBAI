@@ -2,6 +2,7 @@ import { APICallError, RetryError, generateObject } from 'ai'
 import { z } from 'zod'
 import { openai } from '../ai/model'
 import { SYSTEM_PROMPT } from '../properties/dbai-properties'
+import type { TimeRange } from '../types/timeRange'
 import { DbaiError, databaseCode } from './dbai-error'
 
 export const sqlParamSchema = z.union([
@@ -19,6 +20,7 @@ export const sqlPlanSchema = z
     query: z.string().trim().min(1),
     params: z.array(sqlParamSchema),
     type: z.enum(['table', 'timeseries']),
+    timeRangeApplied: z.boolean(),
   })
   .strict()
 
@@ -38,6 +40,7 @@ export const generationSchema = z
 export async function generateSqlPlan(
   question: string,
   databaseSchema: string,
+  timeRange?: TimeRange,
   correction?: { plan: SqlPlan; category: string }
 ): Promise<SqlPlan> {
   try {
@@ -48,6 +51,7 @@ export async function generateSqlPlan(
       system: SYSTEM_PROMPT,
       prompt: JSON.stringify({
         question,
+        timeRange,
         databaseSchema,
         ...(correction && {
           correction,

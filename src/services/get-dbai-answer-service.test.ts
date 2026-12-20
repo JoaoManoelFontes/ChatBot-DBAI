@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import Redis from 'ioredis'
 import { openai } from '../ai/model'
-import { composeSchema, physicalChecksum } from '../utils/normalize-schema'
+import {
+  composeSchema,
+  normalizeMetadata,
+  physicalChecksum,
+} from '../utils/normalize-schema'
 import type { SqlPlan } from './generate-sql-plan'
 
 test('orchestrates generation, backend execution, correction and cache locally', async t => {
@@ -13,9 +17,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
   const { pg } = await import('../db/pg/pg-client')
   const { redis } = await import('../db/redis/redis-client')
   const { registryKey } = await import('../db/redis/schema-registry')
-  const { getDbaiAnswer, questionWithTimeRange } = await import(
-    './get-dbai-answer-service'
-  )
+  const { getDbaiAnswer } = await import('./get-dbai-answer-service')
   t.after(() => pg.end({ timeout: 0 }))
   t.after(() => redis.disconnect())
 
@@ -40,6 +42,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
   const reads: string[] = []
   const writes: unknown[][] = []
   const renewals: unknown[][] = []
+  let beforeCacheEffect = () => {}
   t.mock.method(Redis.prototype, 'get', async (key: string) => {
     if (key === registryKey) return registry
     reads.push(key)
@@ -58,6 +61,38 @@ test('orchestrates generation, backend execution, correction and cache locally',
       return 'OK'
     }
   )
+  t.mock.method(
+    Redis.prototype,
+    'eval',
+    async (
+      _script: string,
+      count: number,
+      registryName: string,
+      key: string,
+      createdAt: string,
+      version: string,
+      operation: string,
+      value: string
+    ) => {
+      assert.equal(count, 2)
+      assert.equal(registryName, registryKey)
+      beforeCacheEffect()
+      let current: typeof initialRegistry | null
+      try {
+        current = JSON.parse(registry ?? 'null')
+      } catch {
+        return 0
+      }
+      if (
+        !current ||
+        current.createdAt !== createdAt ||
+        String(current.version) !== version
+      )
+        return 0
+      if (operation === 'publish') return redis.set(key, value, 'EX', 3600)
+      return redis.expire(key, 3600)
+    }
+  )
   t.mock.method(pg, 'unsafe', (() => {
     throw new Error('Questions must not introspect')
   }) as unknown as typeof pg.unsafe)
@@ -66,12 +101,13 @@ test('orchestrates generation, backend execution, correction and cache locally',
     query: 'SELECT $1 AS value',
     params: ['input'],
     type: 'timeseries',
+    timeRangeApplied: false,
   }
   let generated: unknown[] = []
   let failures: unknown[] = []
   let rows: unknown[][] = [['PRIVATE_DATABASE_VALUE']]
   let oid = 25
-  const requests: unknown[] = []
+  const requests: Parameters<typeof openai.doGenerate>[0][] = []
   const executions: { query: string; params: unknown[]; options: unknown }[] =
     []
   const transactions: string[] = []
@@ -119,6 +155,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
   function reset() {
     registry = JSON.stringify(initialRegistry)
     onGeneration = () => {}
+    beforeCacheEffect = () => {}
     cache.clear()
     reads.length = 0
     writes.length = 0
@@ -143,6 +180,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
       }
       const temporalPlan = {
         ...plan,
+        timeRangeApplied: true,
         query:
           'SELECT $1 AS value WHERE CURRENT_DATE BETWEEN $2::date AND $3::date',
         params: ['input', params.timeRange.from, params.timeRange.to],
@@ -167,7 +205,6 @@ test('orchestrates generation, backend execution, correction and cache locally',
         false
       )
       assert.ok(JSON.stringify(requests).includes('2026-01-01'))
-      assert.equal(questionWithTimeRange('Q'), 'Q')
       const changed = await getDbaiAnswer(
         { ...params, timeRange: { ...params.timeRange, to: '2026-03-01' } },
         log
@@ -210,6 +247,130 @@ test('orchestrates generation, backend execution, correction and cache locally',
   )
 
   await t.test(
+    'rejects unapplied external intervals in generated, cached and corrected plans',
+    async () => {
+      reset()
+      const explicit = {
+        ...plan,
+        type: 'table',
+        query: 'SELECT $1::date AS value',
+        params: ['2020-01-01'],
+        timeRangeApplied: false,
+      }
+      const params = {
+        question: 'List records',
+        timeRange: { from: '2026-01-01', to: '2026-02-01' },
+      }
+      generated = [{ result: { status: 'plan', plan: explicit } }]
+      await assert.rejects(getDbaiAnswer(params, log), {
+        code: 'insufficient_information',
+      })
+      assert.equal(executions.length, 0)
+      assert.equal(writes.length, 0)
+      assert.equal(requests.length, 1)
+
+      cache.set(
+        reads[0],
+        JSON.stringify({
+          query: explicit.query,
+          params: { param: explicit.params },
+          type: explicit.type,
+          timeRangeApplied: false,
+          schemaVersion: initialRegistry.version,
+          registryCreatedAt: initialRegistry.createdAt,
+        })
+      )
+      await assert.rejects(getDbaiAnswer(params, log), {
+        code: 'insufficient_information',
+      })
+      assert.equal(executions.length, 0)
+      assert.equal(requests.length, 1)
+      assert.equal(writes.length, 0)
+
+      reset()
+      generated = [{ result: { status: 'plan', plan: explicit } }]
+      const withoutRange = await getDbaiAnswer({ question: 'Q' }, log)
+      assert.deepEqual(withoutRange.sql_params.param, explicit.params)
+
+      reset()
+      const temporal = {
+        ...explicit,
+        query: 'SELECT $1::date AS value WHERE CURRENT_DATE <= $2::date',
+        params: [params.timeRange.from, params.timeRange.to],
+        timeRangeApplied: true,
+      }
+      generated = [temporal, explicit].map(plan => ({
+        result: { status: 'plan', plan },
+      }))
+      failures = [{ code: '42703' }]
+      await assert.rejects(getDbaiAnswer(params, log), {
+        code: 'insufficient_information',
+      })
+      assert.equal(executions.length, 1)
+      assert.equal(writes.length, 0)
+      const serialized = JSON.stringify(requests)
+      assert.ok(serialized.includes('List records'))
+      assert.equal(serialized.includes('TimeRange:'), false)
+      assert.equal(requests.length, 2)
+      reset()
+      generated = [{ result: { status: 'plan', plan: temporal } }]
+      await assert.rejects(getDbaiAnswer({ question: 'Q' }, log), {
+        code: 'unsafe_query',
+      })
+      assert.equal(executions.length, 0)
+    }
+  )
+
+  await t.test(
+    'cache effects use the current identity without changing a captured hit or retrying',
+    async () => {
+      for (const replacement of [
+        { ...initialRegistry, version: 2, revision: 2 },
+        { ...initialRegistry, createdAt: '2026-02-01T00:00:00.000Z' },
+        null,
+      ]) {
+        reset()
+        await getDbaiAnswer({ question: 'Q' }, log)
+        const original = cache.get(reads[0])
+        beforeCacheEffect = () => {
+          registry = replacement ? JSON.stringify(replacement) : null
+        }
+        await getDbaiAnswer({ question: 'Q' }, log)
+        assert.equal(renewals.length, 0)
+        assert.equal(requests.length, 1)
+        assert.equal(executions.length, 2)
+        assert.equal(cache.get(reads[0]), original)
+        assert.equal(writes.length, 1)
+      }
+      reset()
+      beforeCacheEffect = () => {
+        registry = JSON.stringify({ ...initialRegistry, revision: 99 })
+      }
+      await getDbaiAnswer({ question: 'Q' }, log)
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(writes.length, 1)
+      assert.equal(renewals.length, 1)
+      reset()
+      beforeCacheEffect = () => {
+        registry = JSON.stringify({ ...initialRegistry, version: 2 })
+      }
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(writes.length, 0)
+      assert.equal(executions.length, 1)
+      assert.equal(requests.length, 1)
+      reset()
+      await getDbaiAnswer({ question: 'Q' }, log)
+      const failingEffect = t.mock.method(redis, 'eval', async () => {
+        throw new Error('unavailable')
+      })
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 1)
+      assert.equal(executions.length, 2)
+      failingEffect.mock.restore()
+    }
+  )
+
+  await t.test(
     'rejects invalid temporal bindings before execution',
     async () => {
       const params = {
@@ -229,6 +390,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
               status: 'plan',
               plan: {
                 ...plan,
+                timeRangeApplied: true,
                 query: values.length
                   ? `SELECT ${values.map((_, index) => `$${index + 1}`).join(', ')}`
                   : 'SELECT 1 AS value',
@@ -247,6 +409,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
       reset()
       const temporalPlan = {
         ...plan,
+        timeRangeApplied: true,
         query:
           'SELECT $1 AS value WHERE CURRENT_DATE BETWEEN $2::date AND $3::date',
         params: ['input', params.timeRange.from, params.timeRange.to],
@@ -306,6 +469,8 @@ test('orchestrates generation, backend execution, correction and cache locally',
         { query: undefined },
         { params: undefined },
         { type: undefined },
+        { timeRangeApplied: undefined },
+        { timeRangeApplied: 'false' },
       ]) {
         cache.set(key, JSON.stringify({ ...valid, ...patch }))
         await getDbaiAnswer({ question: 'Q' }, log)
@@ -327,6 +492,91 @@ test('orchestrates generation, backend execution, correction and cache locally',
   )
 
   await t.test(
+    'only the captured effective schema reaches generation and correction; later requests see new visibility',
+    async () => {
+      reset()
+      const physical = {
+        schema: [
+          {
+            schemaName: 'public',
+            name: 'events',
+            description: null,
+            columns: ['value', 'PRIVATE_HIDDEN_COLUMN'].map(name => ({
+              name,
+              type: 'text',
+              dataType: 'text',
+              description: null,
+              null: true,
+              default: null,
+              primary: false,
+              unique: false,
+            })),
+          },
+        ],
+        relations: [],
+      }
+      const metadata = normalizeMetadata({
+        tables: [
+          {
+            schemaName: 'public',
+            name: 'events',
+            columns: [{ name: 'PRIVATE_HIDDEN_COLUMN', enabled: false }],
+          },
+        ],
+      })
+      const captured = {
+        ...initialRegistry,
+        physicalSchema: physical,
+        physicalChecksum: physicalChecksum(physical),
+        metadata,
+        effectiveSchema: composeSchema(physical, metadata),
+      }
+      registry = JSON.stringify(captured)
+      const changedMetadata = normalizeMetadata({
+        tables: [{ ...metadata.tables[0], enabled: false }],
+      })
+      onGeneration = () => {
+        registry = JSON.stringify({
+          ...captured,
+          version: 2,
+          revision: 2,
+          metadata: changedMetadata,
+          effectiveSchema: composeSchema(physical, changedMetadata),
+        })
+      }
+      failures = [{ code: '42703' }]
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 2)
+      assert.equal(executions.length, 2)
+      assert.equal(writes.length, 0)
+      for (const request of requests) {
+        const user = request.prompt.find(message => message.role === 'user')
+        assert.ok(user?.role === 'user')
+        const text = user.content.find(part => part.type === 'text')
+        assert.ok(text?.type === 'text')
+        const context = JSON.parse(text.text)
+        assert.deepEqual(
+          JSON.parse(context.databaseSchema),
+          captured.effectiveSchema
+        )
+        assert.equal(text.text.includes('PRIVATE_HIDDEN_COLUMN'), false)
+        assert.equal('metadata' in context, false)
+      }
+      await getDbaiAnswer({ question: 'Q' }, log)
+      assert.equal(requests.length, 3)
+      const user = requests[2].prompt.find(message => message.role === 'user')
+      assert.ok(user?.role === 'user')
+      const text = user.content.find(part => part.type === 'text')
+      assert.ok(text?.type === 'text')
+      assert.deepEqual(JSON.parse(JSON.parse(text.text).databaseSchema), {
+        schema: [],
+        relations: [],
+      })
+      assert.equal(JSON.parse(String(writes[0][1])).schemaVersion, 2)
+    }
+  )
+
+  await t.test(
     'generation, correction and late publication retain the captured identity',
     async () => {
       reset()
@@ -340,11 +590,11 @@ test('orchestrates generation, backend execution, correction and cache locally',
       failures = [{ code: '42703' }]
       await getDbaiAnswer({ question: 'Q' }, log)
       assert.equal(requests.length, 2)
-      assert.equal(JSON.parse(String(writes[0][1])).schemaVersion, 1)
-      assert.ok(String(writes[0][0]).includes(':v1:'))
+      assert.equal(writes.length, 0)
+      assert.equal(executions.length, 2)
       await getDbaiAnswer({ question: 'Q' }, log)
       assert.equal(requests.length, 3)
-      assert.equal(JSON.parse(String(writes[1][1])).schemaVersion, 2)
+      assert.equal(JSON.parse(String(writes[0][1])).schemaVersion, 2)
     }
   )
 
@@ -357,6 +607,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
       }
       const temporalPlan = {
         ...plan,
+        timeRangeApplied: true,
         query: 'SELECT $1::date AS value WHERE CURRENT_DATE <= $2::date',
         params: [params.timeRange.from, params.timeRange.to],
       }
@@ -537,6 +788,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
           query: 'SELECT $2',
           params: { param: ['a'] },
           type: 'table',
+          timeRangeApplied: false,
           schemaVersion: initialRegistry.version,
           registryCreatedAt: initialRegistry.createdAt,
         })
@@ -593,6 +845,24 @@ test('orchestrates generation, backend execution, correction and cache locally',
         assert.equal(success.statusCode, 200)
         assert.equal(success.json().generated_sql, plan.query)
         assert.deepEqual(success.json().sql_params, { param: plan.params })
+        reset()
+        const unappliedRange = await app.inject({
+          method: 'POST',
+          url: '/chat/dbai',
+          payload: {
+            question: 'Quantas inscrições existem na tabela subscriptions?',
+            timeRange: {
+              from: '1900-01-01T00:00:00Z',
+              to: '1901-01-01T00:00:00Z',
+            },
+          },
+        })
+        assert.equal(unappliedRange.statusCode, 422)
+        assert.deepEqual(unappliedRange.json(), {
+          error: 'insufficient_information',
+        })
+        assert.equal(executions.length, 0)
+        assert.equal(writes.length, 0)
         for (const status of [
           'unrelated_question',
           'insufficient_information',

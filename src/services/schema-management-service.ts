@@ -10,6 +10,7 @@ import {
   type Metadata,
   type SchemaRegistry,
   composeSchema,
+  metadataWriteSchema,
   normalizeMetadata,
   normalizeSchema,
   physicalChecksum,
@@ -39,28 +40,112 @@ export async function replaceSchemaMetadata(
   const previous = await requireSchemaRegistry()
   if (previous.revision !== expectedRevision)
     throw new SchemaManagementError(409)
-  const metadata = normalizeMetadata(input)
+  const metadata = normalizeMetadata(metadataWriteSchema.parse(input))
   const reconciled = reconcileMetadata(previous.physicalSchema, metadata)
+  const disabled = [
+    ...previous.invalidMetadata.filter(
+      item => item.field === 'enabled' && item.value === false
+    ),
+    ...previous.metadata.tables.flatMap(table => [
+      ...(table.enabled === false ? [{ ...table, column: undefined }] : []),
+      ...table.columns
+        .filter(c => c.enabled === false)
+        .map(c => ({ ...table, column: c.name })),
+    ]),
+  ]
+  for (const item of disabled) {
+    const table = metadata.tables.find(
+      t => t.schemaName === item.schemaName && t.name === item.name
+    )
+    if (
+      !table ||
+      (item.column !== undefined &&
+        !table.columns.some(c => c.name === item.column))
+    )
+      throw new SchemaManagementError(422)
+    if ('field' in item && item.column === undefined && table.enabled !== false)
+      throw new SchemaManagementError(422)
+  }
+  const knownPending = (item: (typeof reconciled.invalidMetadata)[number]) =>
+    item.field === 'enabled' &&
+    item.value === false &&
+    previous.invalidMetadata.some(
+      p =>
+        p.schemaName === item.schemaName &&
+        p.name === item.name &&
+        p.column === item.column &&
+        p.field === 'enabled' &&
+        p.value === false
+    )
+  for (const configured of metadata.tables) {
+    const table = previous.physicalSchema.schema.find(
+      t => t.schemaName === configured.schemaName && t.name === configured.name
+    )
+    for (const column of configured.columns) {
+      if (
+        !table?.columns.some(c => c.name === column.name) &&
+        !(
+          column.enabled === false &&
+          knownPending({
+            schemaName: configured.schemaName,
+            name: configured.name,
+            column: column.name,
+            field: 'enabled',
+            value: false,
+            reason: table ? 'column_removed' : 'table_removed',
+          })
+        )
+      )
+        throw new SchemaManagementError(422)
+    }
+  }
   if (
-    reconciled.invalidMetadata.length ||
+    reconciled.invalidMetadata.some(item => !knownPending(item)) ||
     metadata.tables.some(
       configured =>
         !previous.physicalSchema.schema.some(
           table =>
             table.schemaName === configured.schemaName &&
             table.name === configured.name
+        ) &&
+        !(
+          configured.enabled === false &&
+          previous.invalidMetadata.some(
+            p =>
+              p.schemaName === configured.schemaName &&
+              p.name === configured.name &&
+              p.column === undefined &&
+              p.field === 'enabled' &&
+              p.value === false
+          )
+        ) &&
+        !(
+          configured.enabled === true &&
+          configured.columns.length > 0 &&
+          configured.description === undefined &&
+          configured.time_column === undefined &&
+          configured.columns.every(c => c.enabled === false)
         )
     )
   ) {
     throw new SchemaManagementError(422)
   }
-  if (same(metadata, previous.metadata) && !previous.invalidMetadata.length)
+  const active = reconciled.metadata
+  const pending = reconciled.invalidMetadata
+  if (
+    same(active, previous.metadata) &&
+    same(pending, previous.invalidMetadata)
+  )
     return previous
-  const effectiveSchema = composeSchema(previous.physicalSchema, metadata)
+  const effectiveSchema = composeSchema(
+    previous.physicalSchema,
+    active,
+    pending
+  )
   const candidate = {
     ...previous,
-    metadata,
-    invalidMetadata: [],
+    metadata: active,
+    invalidMetadata: pending,
     effectiveSchema,
     version:
       previous.version +
@@ -93,19 +178,22 @@ export async function synchronizeSchema(
       stage = 'composition'
       const reconciled = reconcileMetadata(
         physicalSchema,
-        previous?.metadata ?? { tables: [] }
+        previous?.metadata ?? { tables: [] },
+        previous?.invalidMetadata
       )
       const metadata = reconciled.metadata
-      const invalidMetadata = [
-        ...(previous?.invalidMetadata ?? []),
-        ...reconciled.invalidMetadata,
-      ]
-      const effectiveSchema = composeSchema(physicalSchema, metadata)
+      const invalidMetadata = reconciled.invalidMetadata
+      const effectiveSchema = composeSchema(
+        physicalSchema,
+        metadata,
+        invalidMetadata
+      )
       const now = new Date().toISOString()
       const changed =
         !previous ||
         !same(physicalSchema, previous.physicalSchema) ||
         !same(metadata, previous.metadata) ||
+        !same(effectiveSchema, previous.effectiveSchema) ||
         !same(invalidMetadata, previous.invalidMetadata)
       const candidate: SchemaRegistry = changed
         ? {

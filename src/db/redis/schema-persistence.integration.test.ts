@@ -46,14 +46,53 @@ test(
       )
       ready()
     }
-    const physical = { schema: [], relations: [] }
-    const metadata = { tables: [] }
+    const physical = {
+      schema: [
+        {
+          schemaName: 'public',
+          name: 'events',
+          description: null,
+          columns: [
+            {
+              name: 'at',
+              type: 'date',
+              dataType: 'date',
+              description: null,
+              null: true,
+              default: null,
+              primary: false,
+              unique: false,
+            },
+          ],
+        },
+      ],
+      relations: [],
+    }
+    const metadata = {
+      tables: [
+        {
+          schemaName: 'public',
+          name: 'events',
+          enabled: false,
+          time_column: 'at',
+          columns: [{ name: 'at', enabled: false }],
+        },
+      ],
+    }
     const now = new Date().toISOString()
     const document = JSON.stringify(
       registrySchema.parse({
         physicalSchema: physical,
         metadata,
-        invalidMetadata: [],
+        invalidMetadata: [
+          {
+            schemaName: 'public',
+            name: 'removed',
+            field: 'enabled',
+            value: false,
+            reason: 'table_removed',
+          },
+        ],
         effectiveSchema: composeSchema(physical, metadata),
         physicalChecksum: physicalChecksum(physical),
         createdAt: now,

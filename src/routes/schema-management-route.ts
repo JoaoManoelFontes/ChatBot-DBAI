@@ -6,7 +6,7 @@ import {
   replaceSchemaMetadata,
   synchronizeSchema,
 } from '../services/schema-management-service'
-import { metadataSchema, registrySchema } from '../utils/normalize-schema'
+import { metadataWriteSchema, registrySchema } from '../utils/normalize-schema'
 
 const errorSchema = z.object({ error: z.string() })
 const errors = { 409: errorSchema, 422: errorSchema, 503: errorSchema }
@@ -76,7 +76,7 @@ export const schemaManagementRoute: FastifyPluginAsyncZod = async app => {
         body: z
           .object({
             expectedRevision: z.number().int().positive().safe(),
-            metadata: metadataSchema,
+            metadata: metadataWriteSchema,
           })
           .strict(),
         response: { 200: registrySchema, 400: errorSchema, ...errors },

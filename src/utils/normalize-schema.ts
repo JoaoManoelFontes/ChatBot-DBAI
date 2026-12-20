@@ -75,42 +75,64 @@ export const physicalSchema = z
     })
   }, 'Invalid physical identities or relationships')
 
-export const metadataSchema = z
+const metadataTableSchema = z
   .object({
-    tables: z.array(
+    schemaName: z.string(),
+    name: z.string(),
+    enabled: z.boolean().default(true),
+    description: z.string().optional(),
+    time_column: z.string().optional(),
+    columns: z.array(
       z
         .object({
-          schemaName: z.string(),
           name: z.string(),
+          enabled: z.boolean().default(true),
           description: z.string().optional(),
-          time_column: z.string().optional(),
-          columns: z.array(
-            z
-              .object({
-                name: z.string(),
-                description: z.string(),
-              })
-              .strict()
-          ),
         })
         .strict()
     ),
   })
   .strict()
-  .refine(
-    value =>
-      unique(value.tables, tableId) &&
-      value.tables.every(table => unique(table.columns, c => c.name)),
-    'Duplicate metadata identities'
+
+function validMetadata(value: {
+  tables: z.input<typeof metadataTableSchema>[]
+}) {
+  return (
+    unique(value.tables, tableId) &&
+    value.tables.every(table => unique(table.columns, c => c.name))
   )
+}
+
+export const metadataWriteSchema = z
+  .object({
+    tables: z.array(
+      metadataTableSchema.extend({
+        enabled: z.boolean(),
+        columns: z.array(
+          metadataTableSchema.shape.columns.element.extend({
+            enabled: z.boolean(),
+          })
+        ),
+      })
+    ),
+  })
+  .strict()
+  .refine(validMetadata, 'Duplicate metadata identities')
+
+export const metadataSchema = z
+  .object({
+    tables: z.array(metadataTableSchema),
+  })
+  .strict()
+  .refine(validMetadata, 'Duplicate metadata identities')
 
 const invalidMetadataSchema = z
   .object({
     schemaName: z.string(),
     name: z.string(),
     column: z.string().optional(),
-    field: z.enum(['description', 'time_column']),
-    value: z.string(),
+    field: z.enum(['description', 'time_column', 'enabled']),
+    value: z.union([z.string(), z.boolean()]),
     reason: z.enum([
       'table_removed',
       'column_removed',
@@ -118,6 +140,13 @@ const invalidMetadataSchema = z
     ]),
   })
   .strict()
+  .refine(
+    value =>
+      value.field === 'enabled'
+        ? typeof value.value === 'boolean'
+        : typeof value.value === 'string',
+    'Invalid pending value'
+  )
 
 const effectiveSchema = z
   .object({
@@ -127,7 +156,7 @@ const effectiveSchema = z
   .strict()
 
 export type PhysicalSchema = z.infer<typeof physicalSchema>
-export type Metadata = z.infer<typeof metadataSchema>
+export type Metadata = z.input<typeof metadataSchema>
 export type InvalidMetadata = z.infer<typeof invalidMetadataSchema>
 
 function compare(a: string, b: string) {
@@ -174,7 +203,9 @@ export function physicalChecksum(input: PhysicalSchema) {
   return createHash('sha256').update(JSON.stringify(projection)).digest('hex')
 }
 
-export function normalizeMetadata(input: Metadata): Metadata {
+export function normalizeMetadata(
+  input: Metadata
+): z.infer<typeof metadataSchema> {
   const value = metadataSchema.parse(input)
   return {
     tables: value.tables
@@ -188,20 +219,52 @@ export function normalizeMetadata(input: Metadata): Metadata {
 
 export function reconcileMetadata(
   physical: PhysicalSchema,
-  metadata: Metadata
+  metadata: Metadata,
+  pending: InvalidMetadata[] = []
 ) {
-  const invalidMetadata: InvalidMetadata[] = []
-  const tables: Metadata['tables'] = []
-  for (const configured of normalizeMetadata(metadata).tables) {
+  const input = normalizeMetadata(metadata)
+  const invalidMetadata = pending.filter(item => {
+    if (item.field !== 'enabled' || item.value !== false) return true
+    const table = physical.schema.find(t => tableId(t) === tableId(item))
+    if (
+      !table ||
+      (item.column !== undefined &&
+        !table.columns.some(c => c.name === item.column))
+    )
+      return true
+    let configured = input.tables.find(t => tableId(t) === tableId(item))
+    if (!configured) {
+      configured = {
+        schemaName: item.schemaName,
+        name: item.name,
+        enabled: true,
+        columns: [],
+      }
+      input.tables.push(configured)
+    }
+    if (item.column === undefined) configured.enabled = false
+    else {
+      let column = configured.columns.find(c => c.name === item.column)
+      if (!column) {
+        column = { name: item.column, enabled: false }
+        configured.columns.push(column)
+      }
+      column.enabled = false
+    }
+    return false
+  })
+  const tables: z.infer<typeof metadataSchema>['tables'] = []
+  for (const configured of input.tables) {
     const table = physical.schema.find(t => tableId(t) === tableId(configured))
-    const valid: Metadata['tables'][number] = {
+    const valid: z.infer<typeof metadataSchema>['tables'][number] = {
       schemaName: configured.schemaName,
       name: configured.name,
+      enabled: configured.enabled ?? true,
       columns: [],
     }
     const invalidate = (
       field: InvalidMetadata['field'],
-      value: string,
+      value: string | boolean,
       reason: InvalidMetadata['reason'],
       column?: string
     ) => {
@@ -214,20 +277,15 @@ export function reconcileMetadata(
         ...(column === undefined ? {} : { column }),
       })
     }
+    if (!table && configured.enabled === false)
+      invalidate('enabled', false, 'table_removed')
     if (configured.description !== undefined) {
       if (table) valid.description = configured.description
       else invalidate('description', configured.description, 'table_removed')
     }
     if (configured.time_column !== undefined) {
       const column = table?.columns.find(c => c.name === configured.time_column)
-      if (
-        column &&
-        [
-          'date',
-          'timestamp without time zone',
-          'timestamp with time zone',
-        ].includes(column.type)
-      ) {
+      if (column && isTemporalType(column.type)) {
         valid.time_column = configured.time_column
       } else {
         invalidate(
@@ -244,20 +302,124 @@ export function reconcileMetadata(
     for (const column of configured.columns) {
       if (table?.columns.some(c => c.name === column.name))
         valid.columns.push(column)
-      else
-        invalidate(
-          'description',
-          column.description,
-          table ? 'column_removed' : 'table_removed',
-          column.name
-        )
+      else {
+        const reason = table ? 'column_removed' : 'table_removed'
+        if (column.description !== undefined)
+          invalidate('description', column.description, reason, column.name)
+        if (column.enabled === false)
+          invalidate('enabled', false, reason, column.name)
+      }
     }
     if (table) tables.push(valid)
   }
   return { metadata: normalizeMetadata({ tables }), invalidMetadata }
 }
 
-export function composeSchema(physical: PhysicalSchema, metadata: Metadata) {
+export function composeSchema(
+  physical: PhysicalSchema,
+  metadata: Metadata,
+  pending: InvalidMetadata[] = []
+) {
+  const hidden = pending
+    .filter(item => item.field === 'enabled' && item.value === false)
+    .map(item => item.column ?? item.name)
+  for (const table of physical.schema) {
+    const configured = metadata.tables.find(t => tableId(t) === tableId(table))
+    if (configured?.enabled === false) hidden.push(table.name)
+    for (const column of table.columns) {
+      if (
+        configured?.enabled === false ||
+        configured?.columns.some(
+          c => c.name === column.name && c.enabled === false
+        )
+      )
+        hidden.push(column.name)
+    }
+  }
+  const patterns = [...new Set(hidden)].filter(Boolean).map(name => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const quoted = name
+      .replace(/"/g, '""')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(
+      `(?<![\\p{L}\\p{N}_$])(?:"${quoted}"|${escaped})(?![\\p{L}\\p{N}_$])`,
+      'iu'
+    )
+  })
+  const referencesHidden = (text: string | null) =>
+    text !== null && patterns.some(pattern => pattern.test(text))
+  const sanitize = (text: string | null) =>
+    referencesHidden(text) ? null : text
+  const schema = physical.schema.flatMap(table => {
+    const configured = metadata.tables.find(t => tableId(t) === tableId(table))
+    if (configured?.enabled === false) return []
+    const columns = table.columns
+      .filter(
+        column =>
+          !configured?.columns.some(
+            c => c.name === column.name && c.enabled === false
+          )
+      )
+      .map(column => ({
+        ...column,
+        description: sanitize(
+          configured?.columns.find(c => c.name === column.name)?.description ??
+            column.description
+        ),
+        default: sanitize(column.default),
+      }))
+    const timeColumn = columns.find(c => c.name === configured?.time_column)
+    return [
+      {
+        ...table,
+        description: sanitize(configured?.description ?? table.description),
+        columns,
+        ...(timeColumn && isTemporalType(timeColumn.type)
+          ? { time_column: timeColumn.name }
+          : {}),
+      },
+    ]
+  })
+  const unavailable = new Set<string>()
+  const relationId = (relation: PhysicalSchema['relations'][number]) =>
+    JSON.stringify([
+      relation.fromSchema,
+      relation.fromTable,
+      relation.constraintName,
+    ])
+  for (const relation of physical.relations) {
+    if (
+      referencesHidden(relation.constraintName) ||
+      !schema.some(
+        t =>
+          t.schemaName === relation.fromSchema &&
+          t.name === relation.fromTable &&
+          t.columns.some(c => c.name === relation.fromColumn)
+      ) ||
+      !schema.some(
+        t =>
+          t.schemaName === relation.toSchema &&
+          t.name === relation.toTable &&
+          t.columns.some(c => c.name === relation.toColumn)
+      )
+    )
+      unavailable.add(relationId(relation))
+  }
+  return {
+    schema,
+    relations: physical.relations.filter(r => !unavailable.has(relationId(r))),
+  }
+}
+
+function isTemporalType(type: string) {
+  return [
+    'date',
+    'timestamp without time zone',
+    'timestamp with time zone',
+  ].includes(type)
+}
+
+function composeLegacySchema(physical: PhysicalSchema, metadata: Metadata) {
   return {
     schema: physical.schema.map(table => {
       const configured = metadata.tables.find(
@@ -304,8 +466,23 @@ export const registrySchema = z
           table => tableId(table) === tableId(configured)
         )
       ) &&
-      JSON.stringify(composeSchema(value.physicalSchema, value.metadata)) ===
-        JSON.stringify(value.effectiveSchema)
+      (JSON.stringify(
+        composeSchema(
+          value.physicalSchema,
+          value.metadata,
+          value.invalidMetadata
+        )
+      ) === JSON.stringify(value.effectiveSchema) ||
+        (value.invalidMetadata.every(
+          item => item.field !== 'enabled' || item.value !== false
+        ) &&
+          value.metadata.tables.every(
+            t =>
+              t.enabled !== false && t.columns.every(c => c.enabled !== false)
+          ) &&
+          JSON.stringify(
+            composeLegacySchema(value.physicalSchema, value.metadata)
+          ) === JSON.stringify(value.effectiveSchema)))
     )
   }, 'Inconsistent registry context')
 

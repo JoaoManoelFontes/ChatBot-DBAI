@@ -5,7 +5,12 @@ import { openai } from '../ai/model'
 import { generateSqlPlan, generationSchema } from './generate-sql-plan'
 
 afterEach(() => mock.restoreAll())
-const plan = { query: 'SELECT $1', params: ['example'], type: 'table' }
+const plan = {
+  query: 'SELECT $1',
+  params: ['example'],
+  type: 'table',
+  timeRangeApplied: false,
+}
 
 function output(value: unknown) {
   return {
@@ -43,6 +48,12 @@ test('distinguishes unrelated and insufficient outcomes without executable SQL',
 })
 
 test('rejects malformed plans and non-JSON generation without fallback', async () => {
+  const { timeRangeApplied, ...legacy } = plan
+  assert.equal(
+    generationSchema.safeParse({ result: { status: 'plan', plan: legacy } })
+      .success,
+    false
+  )
   assert.equal(
     generationSchema.safeParse({
       result: { status: 'plan', plan: { ...plan, query: '' } },
@@ -56,6 +67,71 @@ test('rejects malformed plans and non-JSON generation without fallback', async (
   await assert.rejects(generateSqlPlan('question', 'schema'), {
     code: 'generation_failed',
   })
+})
+
+test('generation and correction keep original questions, external interval and only supplied context', async () => {
+  const contexts: unknown[] = []
+  mock.method(
+    openai,
+    'doGenerate',
+    async (request: Parameters<typeof openai.doGenerate>[0]) => {
+      const user = request.prompt.find(message => message.role === 'user')
+      assert.ok(user && user.role === 'user')
+      const text = user.content.find(part => part.type === 'text')
+      assert.ok(text && text.type === 'text')
+      contexts.push(JSON.parse(text.text))
+      return output({ result: { status: 'plan', plan } })
+    }
+  )
+  const question = 'Use the explicitly requested visible date'
+  const timeRange = { from: '2026-01-01', to: '2026-02-01' }
+  for (const schema of [
+    { schema: [{ name: 'no_dates', columns: [] }], relations: [] },
+    {
+      schema: [{ name: 'events', columns: [{ name: 'at', type: 'date' }] }],
+      relations: [],
+    },
+    {
+      schema: [
+        {
+          name: 'events',
+          time_column: 'at',
+          columns: [{ name: 'at', type: 'date' }],
+        },
+        { name: 'labels', columns: [] },
+      ],
+      relations: [],
+    },
+    {
+      schema: [
+        {
+          name: 'events',
+          columns: [
+            { name: 'start', type: 'date' },
+            { name: 'end', type: 'date' },
+          ],
+        },
+      ],
+      relations: [],
+    },
+  ]) {
+    const databaseSchema = JSON.stringify(schema)
+    await generateSqlPlan(question, databaseSchema, timeRange)
+    const correction = {
+      plan: { ...plan, type: 'table' as const },
+      category: 'Unknown column reference',
+    }
+    await generateSqlPlan(question, databaseSchema, timeRange, correction)
+    assert.deepEqual(contexts.at(-2), { question, databaseSchema, timeRange })
+    assert.deepEqual(contexts.at(-1), {
+      question,
+      databaseSchema,
+      timeRange,
+      correction,
+      instruction:
+        'Correct the previous plan while preserving the question intent.',
+    })
+  }
 })
 
 test('classifies provider unavailability and exhausted transport retries as infrastructure', async () => {

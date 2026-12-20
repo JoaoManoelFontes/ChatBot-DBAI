@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 
 test(
@@ -74,10 +75,11 @@ test(
       tables: [
         {
           schemaName: 'public',
+          enabled: true,
           name: 'schema_fixture',
           description: 'Custom',
           time_column: 'at',
-          columns: [{ name: 'label', description: 'Label' }],
+          columns: [{ name: 'label', enabled: true, description: 'Label' }],
         },
       ],
     }
@@ -169,7 +171,8 @@ test(
       'SELECT 1',
       { param: [] },
       'table',
-      identity
+      identity,
+      false
     )
     const cached = await getQueryByQuestion('test', identity)
     assert.ok(cached)
@@ -181,6 +184,93 @@ test(
       null
     )
     assert.equal(await redis.ttl(registryKey), -1)
+
+    await t.test(
+      'atomic cache effects suppress stale identities and preserve captured hits',
+      async () => {
+        const document = synchronized.registry
+        const key = `grafana_question_cache:${identity.createdAt}:v${identity.version}:${createHash('sha256').update('atomic').digest('hex')}`
+        const publish = () =>
+          storeQueryForQuestion(
+            'atomic',
+            'SELECT 1',
+            { param: [] },
+            'table',
+            identity,
+            false
+          )
+        await publish()
+        const content = await redis.get(key)
+        assert.ok(content)
+        assert.equal(JSON.parse(content).timeRangeApplied, false)
+        assert.ok((await redis.ttl(key)) > 3500)
+        for (const replacement of [
+          JSON.stringify({ ...document, version: document.version + 1 }),
+          JSON.stringify({
+            ...document,
+            createdAt: '2027-01-01T00:00:00.000Z',
+          }),
+          null,
+          '{}',
+          '{invalid',
+          JSON.stringify({ ...document, metadata: null }),
+        ]) {
+          await redis.set(registryKey, JSON.stringify(document))
+          await redis.expire(key, 60)
+          let effects = 0
+          const race = t.mock.method(redis, 'eval', (async (
+            ...args: unknown[]
+          ) => {
+            effects++
+            if (replacement === null) await redis.del(registryKey)
+            else await redis.set(registryKey, replacement)
+            return Reflect.apply(evalOriginal, redis, args)
+          }) as typeof redis.eval)
+          try {
+            // The registry changes after cache GET and before the atomic renewal.
+            assert.ok(await getQueryByQuestion('atomic', identity))
+            assert.ok((await redis.ttl(key)) <= 60)
+            assert.ok((await redis.ttl(key)) > 50)
+            // A later publication must leave both contents and TTL unchanged.
+            await storeQueryForQuestion(
+              'atomic',
+              'SELECT 2',
+              { param: [] },
+              'table',
+              identity,
+              false
+            )
+            assert.equal(await redis.get(key), content)
+            assert.ok((await redis.ttl(key)) <= 60)
+            assert.equal(effects, 2)
+          } finally {
+            race.mock.restore()
+          }
+        }
+        await redis.set(
+          registryKey,
+          JSON.stringify({ ...document, revision: document.revision + 1 })
+        )
+        assert.ok(await getQueryByQuestion('atomic', identity))
+        assert.ok((await redis.ttl(key)) > 3500)
+        await storeQueryForQuestion(
+          'atomic',
+          'SELECT 3',
+          { param: [] },
+          'table',
+          identity,
+          false
+        )
+        assert.equal(JSON.parse((await redis.get(key)) ?? '').query, 'SELECT 3')
+        const legacy = { ...JSON.parse(content), timeRangeApplied: undefined }
+        await redis.set(key, JSON.stringify(legacy), 'EX', 60)
+        assert.equal(await getQueryByQuestion('atomic', identity), null)
+        assert.ok((await redis.ttl(key)) <= 60)
+        assert.equal(await redis.get(key), JSON.stringify(legacy))
+        await redis.set(registryKey, JSON.stringify(document))
+        await redis.del(key)
+      }
+    )
 
     // These CONFIG changes are restricted by the explicit disposable-host guards.
     const originalMemory = (await redis.config('GET', 'maxmemory')) as string[]

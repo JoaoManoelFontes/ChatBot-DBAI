@@ -6,6 +6,7 @@ const plan = (query: string, params: unknown[] = []) => ({
   query,
   params,
   type: 'table',
+  timeRangeApplied: false,
 })
 
 test('binds repeated positional parameters and ignores quoted/commented text', () => {

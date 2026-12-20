@@ -24,23 +24,19 @@ type FailureLog = (details: {
   technicalCode?: string
 }) => void
 
-export function questionWithTimeRange(question: string, timeRange?: TimeRange) {
-  if (timeRange?.from && timeRange?.to) {
-    return `${question}.
-      TimeRange:
-        From: ${timeRange.from}
-        To: ${timeRange.to}
-    `
-  }
-  return question
-}
-
 function bindTimeRange(
-  plan: SqlPlan,
+  input: SqlPlan,
   timeRange: TimeRange | undefined,
   previousRange: unknown
 ) {
-  if (!timeRange?.from || !timeRange.to) return plan
+  const plan = validateSqlPlan(input)
+  if (!plan.timeRangeApplied) {
+    if (timeRange?.from && timeRange.to) {
+      throw new DbaiError('insufficient_information')
+    }
+    return plan
+  }
+  if (!timeRange?.from || !timeRange.to) throw new DbaiError('unsafe_query')
   const offset = plan.params.length - 2
   if (
     offset < 0 ||
@@ -77,7 +73,6 @@ export async function getDbaiAnswer(
       timeRange?.from && timeRange.to
         ? JSON.stringify([question.trim(), 'timeRange:v1'])
         : question
-    question = questionWithTimeRange(question, timeRange)
     stage = 'cache_read'
     const cached = await getQueryByQuestion(cacheQuestion, identity)
     stage = cached ? 'cache_validation' : 'generation'
@@ -92,8 +87,9 @@ export async function getDbaiAnswer(
               ? cached.params.param
               : undefined,
           type: cached.type,
+          timeRangeApplied: cached.timeRangeApplied,
         })
-      : await generateSqlPlan(question, databaseSchema)
+      : await generateSqlPlan(question, databaseSchema, timeRange)
 
     plan = bindTimeRange(
       plan,
@@ -115,7 +111,10 @@ export async function getDbaiAnswer(
       if (cached || !category) throw executionError(error)
       logFailure({ stage, category: 'correctable_sql', technicalCode: code })
       stage = 'correction_generation'
-      plan = await generateSqlPlan(question, databaseSchema, { plan, category })
+      plan = await generateSqlPlan(question, databaseSchema, timeRange, {
+        plan,
+        category,
+      })
       plan = bindTimeRange(plan, timeRange, timeRange)
       stage = 'correction_execution'
       try {
@@ -139,6 +138,7 @@ export async function getDbaiAnswer(
           { param: plan.params },
           plan.type,
           identity,
+          plan.timeRangeApplied,
           timeRange?.from && timeRange.to ? timeRange : undefined
         ).catch(error =>
           logFailure({

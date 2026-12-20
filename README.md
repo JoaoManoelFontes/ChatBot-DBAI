@@ -59,22 +59,48 @@ Example PUT body (replace entity names with registered names):
     "tables": [{
       "schemaName": "public",
       "name": "events",
+      "enabled": true,
       "description": "Events",
       "time_column": "occurred_at",
-      "columns": [{ "name": "occurred_at", "description": "Event date" }]
+      "columns": [{ "name": "occurred_at", "enabled": true, "description": "Event date" }]
     }]
   }
 }
 ```
 
-Omitted overrides are removed; an empty description is an explicit override.
+Every table/column entry in a PUT must include boolean `enabled`; older clients
+that omit it receive 400. Existing stored entries without flags are read as
+enabled, and administrative responses normalize those flags. Entities without
+metadata are enabled by default. A column entry may configure visibility alone.
+Disabled tables and columns are omitted from `effectiveSchema`, while the full
+physical schema and original settings remain stored. Re-enabling a table respects
+its individual column flags. An enabled table with no visible columns remains
+available for operations such as `COUNT(*)`.
+
+Omitted description/time overrides are removed; an empty description is explicit.
 Without an override, PostgreSQL comments supply descriptions. `time_column`
 accepts only date/timestamp/timestamptz and supplies a default when the question
 does not name another column; it adds no timezone, interval or granularity rules.
 Removed entities and incompatible temporal types move settings to
 `invalidMetadata` (`schemaName`, `name`, optional `column`, `field`, `value`,
-`reason`). Sync never reactivates them. A valid full PUT can reintroduce settings
-explicitly or clear pending settings by omission. PUT does not introspect.
+`reason`). Pending `enabled` values are booleans. Sync restores only retained
+`enabled: false` when the same identity reappears; descriptions and temporal
+settings remain invalid until explicitly configured. Renames are new identities.
+A full PUT must represent every persisted disabled table and column, including
+columns beneath disabled tables and pending removed entities. Omission, even
+`tables: []`, returns 422 rather than re-enabling them. Physically present entities
+require explicit `enabled: true` to re-enable. Known absent entities may retain
+their pending false flags, but cannot receive new descriptions/time settings or
+be re-enabled until present. An enabled table entry may wrap pending disabled
+columns of a removed table. Invented identities are rejected. Other pending
+settings may be cleared by omission. PUT does not introspect.
+
+The projection removes whole composite FKs if any endpoint is unavailable,
+including external destinations. It conservatively nulls selected descriptions
+and defaults containing lexical references to disabled identifiers, without
+fallback, and removes FK groups with such constraint names. Source texts stay
+stored. This is best-effort context omission, not semantic text analysis or new
+SQL authorization. Views remain independent; their dependencies are not traced.
 
 Malformed requests return 400, invalid references/types 422, stale revisions or
 exhausted sync conflicts 409, and unavailable registry/storage/capture 503.
@@ -98,6 +124,44 @@ context versioning. Version increments once per changed effective context;
 revision tracks document writes. SQL cache keys/values include registry creation
 identity and version, preserve the one-hour TTL and temporal rebinding, and
 leave legacy entries to expire without migration or flush.
+
+Only `effectiveSchema` is sent as schema context for generation and correction.
+The original question and external `timeRange` are separate fields. A hidden
+but physically valid `time_column` remains configured and returns when its column
+is enabled again. Explicit temporal references take precedence over the default.
+Without either, generation selects the usable visible date/timestamp/timestamptz
+column that best fits the requested entity and operation, using names,
+descriptions and question context. When several columns are plausible, the model
+chooses the most appropriate one rather than rejecting the ambiguity. Missing
+temporal references return insufficient information only when temporal filtering
+is required and no usable column exists in the effective context. Joins never
+serve solely to find a date; necessary joins can include tables without temporal
+configuration.
+
+With a complete external `timeRange`, filtering is required even when the question
+does not mention a period. If no appropriate visible temporal reference is
+available, generation returns `422 insufficient_information`. The backend also
+rejects generated, cached and corrected plans declaring the interval unapplied
+before executing them. The required internal/cache flag
+`timeRangeApplied` means only that the external interval was applied. With true,
+its from/to bounds are the final two parameters and are rebound on compatible
+hits. With false, every parameter is preserved, including explicit dates. Old
+cache entries without a valid flag are misses without TTL renewal. The public
+Grafana response remains `grafana_result`, `generated_sql` and `sql_params`.
+
+Each request keeps its captured effective schema and `{ createdAt, version }`
+through generation, correction and execution. Concurrent changes affect the
+next request and cause no additional attempt. Redis Lua checks that identity
+atomically with cache publication/TTL renewal. Obsolete snapshots can finish and
+consume compatible hits, but cannot publish or extend TTL; a recreated registry
+with the same version is also incompatible. Revision-only changes permit these
+effects. Failed cache renewal does not invalidate a captured hit. Cache entries
+expire naturally; no flush, scan or promotion to a new version occurs.
+
+Deploy API writers and PUT clients together: older writers do not preserve the
+new flags. Do not clear registry flags for rollback. Visibility is not revocation
+of in-flight queries or an additional PostgreSQL access boundary; existing SQL
+validation and read-only execution remain responsible for execution safeguards.
 
 Compose mounts `redis_data` at `/data`, enables AOF with `appendfsync everysec`
 and `maxmemory-policy noeviction`. Existing containers must be recreated with

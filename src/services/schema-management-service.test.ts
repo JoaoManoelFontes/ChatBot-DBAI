@@ -148,9 +148,10 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           {
             name: 'events',
             schemaName: 'public',
+            enabled: true,
             description: '',
             time_column: 'at',
-            columns: [{ name: 'at', description: 'Custom' }],
+            columns: [{ name: 'at', enabled: true, description: 'Custom' }],
           },
         ],
       })
@@ -190,11 +191,21 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       const baseline = stored
       const current = await requireSchemaRegistry()
       for (const metadata of [
-        { tables: [{ schemaName: 'public', name: 'missing', columns: [] }] },
         {
           tables: [
             {
               schemaName: 'public',
+              enabled: true,
+              name: 'missing',
+              columns: [],
+            },
+          ],
+        },
+        {
+          tables: [
+            {
+              schemaName: 'public',
+              enabled: true,
               name: 'events',
               time_column: 'missing',
               columns: [],
@@ -205,8 +216,9 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           tables: [
             {
               schemaName: 'public',
+              enabled: true,
               name: 'events',
-              columns: [{ name: 'missing', description: '' }],
+              columns: [{ name: 'missing', enabled: true, description: '' }],
             },
           ],
         },
@@ -224,6 +236,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
         {
           tables: Array(2).fill({
             schemaName: 'public',
+            enabled: true,
             name: 'events',
             columns: [],
           }),
@@ -232,8 +245,13 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           tables: [
             {
               schemaName: 'public',
+              enabled: true,
               name: 'events',
-              columns: Array(2).fill({ name: 'at', description: '' }),
+              columns: Array(2).fill({
+                name: 'at',
+                enabled: true,
+                description: '',
+              }),
             },
           ],
         },
@@ -280,8 +298,15 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           {
             name: 'events',
             schemaName: 'public',
+            enabled: true,
             time_column: 'at',
-            columns: [{ name: 'at', description: 'Retained description' }],
+            columns: [
+              {
+                name: 'at',
+                enabled: true,
+                description: 'Retained description',
+              },
+            ],
           },
         ],
       })
@@ -300,6 +325,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           {
             name: 'events',
             schemaName: 'public',
+            enabled: true,
             time_column: 'at',
             columns: [],
           },
@@ -349,6 +375,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
             {
               name: 'events',
               schemaName: 'public',
+              enabled: true,
               description: 'Concurrent override',
               columns: [],
             },
@@ -372,6 +399,174 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       assert.equal(captures, start + 3)
       assert.equal(stored, before)
       writeMode = 'ok'
+    }
+  )
+
+  await t.test(
+    'visibility PUT rejects lost flags, retains pending protections and restores only visibility',
+    async () => {
+      const initial = await requireSchemaRegistry()
+      const savedPhysical = structuredClone(physical)
+      const configured = {
+        schemaName: 'public',
+        name: 'events',
+        enabled: false,
+        time_column: 'at',
+        description: 'Hidden override',
+        columns: [{ name: 'at', enabled: false, description: 'Hidden date' }],
+      }
+      const hidden = await replaceSchemaMetadata(initial.revision, {
+        tables: [configured],
+      })
+      assert.deepEqual(hidden.effectiveSchema.schema, [])
+      assert.equal(hidden.physicalChecksum, initial.physicalChecksum)
+      const edited = await replaceSchemaMetadata(hidden.revision, {
+        tables: [{ ...configured, description: 'Changed while hidden' }],
+      })
+      assert.equal(edited.version, hidden.version)
+      assert.equal(edited.revision, hidden.revision + 1)
+      for (const [metadata, status] of [
+        [{ tables: [] }, 422],
+        [{ tables: [{ ...configured, columns: [] }] }, 422],
+        [{ tables: [{ ...configured, enabled: undefined }] }, 400],
+        [{ tables: [{ ...configured, columns: [{ name: 'at' }] }] }, 400],
+      ] as const) {
+        const before = stored
+        const response = await app.inject({
+          method: 'PUT',
+          url: '/schema/metadata',
+          payload: { expectedRevision: edited.revision, metadata },
+        })
+        assert.equal(response.statusCode, status)
+        assert.equal(stored, before)
+      }
+      assert.equal(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: '/schema/metadata',
+            payload: {
+              expectedRevision: hidden.revision,
+              metadata: { tables: [configured] },
+            },
+          })
+        ).statusCode,
+        409
+      )
+      physical = { schema: [], relations: [] }
+      let removed = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(
+        removed.invalidMetadata.filter(i => i.field === 'enabled').length,
+        2
+      )
+      const pending = {
+        ...configured,
+        description: undefined,
+        time_column: undefined,
+        columns: [{ name: 'at', enabled: false }],
+      }
+      for (const entry of [
+        { ...pending, enabled: true },
+        { ...pending, name: 'invented' },
+        { ...pending, description: 'New invalid override' },
+        { ...pending, time_column: 'at' },
+        { ...pending, columns: [{ name: 'at', enabled: true }] },
+        { ...pending, columns: [{ name: 'invented', enabled: true }] },
+      ]) {
+        const before = stored
+        await assert.rejects(
+          replaceSchemaMetadata(removed.revision, { tables: [entry] }),
+          { statusCode: 422 }
+        )
+        assert.equal(stored, before)
+      }
+      removed = await replaceSchemaMetadata(removed.revision, {
+        tables: [pending],
+      })
+      assert.equal(removed.invalidMetadata.length, 2)
+      physical = savedPhysical
+      const restored = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(restored.metadata.tables[0].enabled, false)
+      assert.equal(restored.metadata.tables[0].columns[0].enabled, false)
+      assert.deepEqual(restored.effectiveSchema.schema, [])
+      assert.equal(restored.metadata.tables[0].time_column, undefined)
+      const tableOnly = await replaceSchemaMetadata(restored.revision, {
+        tables: [{ ...pending, enabled: true }],
+      })
+      assert.deepEqual(tableOnly.effectiveSchema.schema[0].columns, [])
+      const shown = await replaceSchemaMetadata(tableOnly.revision, {
+        tables: [
+          {
+            ...pending,
+            enabled: true,
+            columns: [{ name: 'at', enabled: true }],
+          },
+        ],
+      })
+      assert.equal(shown.effectiveSchema.schema[0].columns.length, 1)
+      assert.equal(shown.effectiveSchema.schema[0].time_column, undefined)
+
+      // A removed table may retain only a column-level protection.
+      await replaceSchemaMetadata(shown.revision, {
+        tables: [{ ...pending, enabled: true }],
+      })
+      physical = { schema: [], relations: [] }
+      removed = (await synchronizeSchema('manual', logger)).registry
+      assert.equal(removed.invalidMetadata.length, 1)
+      await replaceSchemaMetadata(removed.revision, {
+        tables: [{ ...pending, enabled: true }],
+      })
+      physical = savedPhysical
+      const columnRestored = (await synchronizeSchema('manual', logger))
+        .registry
+      assert.equal(columnRestored.effectiveSchema.schema[0].columns.length, 0)
+      const enabled = await replaceSchemaMetadata(columnRestored.revision, {
+        tables: [
+          {
+            ...pending,
+            enabled: true,
+            columns: [{ name: 'at', enabled: true }],
+          },
+        ],
+      })
+      await replaceSchemaMetadata(enabled.revision, { tables: [] })
+
+      const before = stored
+      const legacy = JSON.parse(stored ?? '')
+      legacy.metadata = {
+        tables: [
+          {
+            schemaName: 'public',
+            name: 'events',
+            columns: [{ name: 'at', description: 'Legacy' }],
+          },
+        ],
+      }
+      legacy.effectiveSchema.schema[0].columns[0].description = 'Legacy'
+      stored = JSON.stringify(legacy)
+      for (const url of ['/schema', '/schema/metadata']) {
+        const response = await app.inject(url)
+        assert.equal(response.statusCode, 200)
+        assert.equal(response.json().metadata.tables[0].enabled, true)
+        assert.equal(
+          response.json().metadata.tables[0].columns[0].enabled,
+          true
+        )
+      }
+      stored = before
+      // Leave an override so the existing write-failure checks exercise a write.
+      const current = await requireSchemaRegistry()
+      await replaceSchemaMetadata(current.revision, {
+        tables: [
+          {
+            schemaName: 'public',
+            name: 'events',
+            enabled: true,
+            description: 'Override',
+            columns: [],
+          },
+        ],
+      })
     }
   )
 
