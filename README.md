@@ -44,9 +44,9 @@ port (3333 by default):
 
 | Endpoint | Response / behavior |
 | --- | --- |
-| `GET /schema` | Complete registry, including version, revision and pending invalid settings |
-| `GET /schema/metadata` | `{ metadata, invalidMetadata, version, revision }` |
-| `PUT /schema/metadata` | Full replacement with `{ expectedRevision, metadata }`; returns the registry |
+| `GET /schema` | Complete registry, including version and pending invalid settings |
+| `GET /schema/metadata` | `{ metadata, invalidMetadata, version }` |
+| `PUT /schema/metadata` | Full replacement with `{ expectedVersion, metadata }`; returns the registry |
 | `POST /schema/sync` | No body; returns `{ changed, registry }` |
 | `GET /pg/schema` | Registered physical `{ schema, relations }`, including PostgreSQL comments |
 
@@ -54,7 +54,7 @@ Example PUT body (replace entity names with registered names):
 
 ```json
 {
-  "expectedRevision": 1,
+  "expectedVersion": 1,
   "metadata": {
     "tables": [{
       "schemaName": "public",
@@ -102,7 +102,7 @@ fallback, and removes FK groups with such constraint names. Source texts stay
 stored. This is best-effort context omission, not semantic text analysis or new
 SQL authorization. Views remain independent; their dependencies are not traced.
 
-Malformed requests return 400, invalid references/types 422, stale revisions or
+Malformed requests return 400, invalid references/types 422, stale versions or
 exhausted sync conflicts 409, and unavailable registry/storage/capture 503.
 After 409, reread before replacing. After a write timeout/503, query the registry
 before retrying: the write may have committed. No compensating rollback occurs.
@@ -119,9 +119,11 @@ edits preserve `lastSyncedAt`. In-flight questions retain their original snapsho
 The physical checksum covers represented tables, columns, types, null/default,
 PK/UNIQUE flags and FK pairs. It excludes comments and administrative metadata;
 it does not cover unrepresented indexes, triggers, grants, column positions or
-complete PK/UNIQUE constraint grouping. Comments still participate in effective
-context versioning. Version increments once per changed effective context;
-revision tracks document writes. SQL cache keys/values include registry creation
+complete PK/UNIQUE constraint grouping. Every real published change increments
+version once, including hidden edits,
+overridden comments and pending settings. Creation starts at 1; no-ops preserve
+version and all timestamps. Atomic writes compare version and createdAt.
+SQL cache keys/values include registry creation
 identity and version, preserve the one-hour TTL and temporal rebinding, and
 leave legacy entries to expire without migration or flush.
 
@@ -154,8 +156,9 @@ through generation, correction and execution. Concurrent changes affect the
 next request and cause no additional attempt. Redis Lua checks that identity
 atomically with cache publication/TTL renewal. Obsolete snapshots can finish and
 consume compatible hits, but cannot publish or extend TTL; a recreated registry
-with the same version is also incompatible. Revision-only changes permit these
-effects. Failed cache renewal does not invalidate a captured hit. Cache entries
+with the same version is also incompatible. Every published content change
+supersedes the previous identity. Failed cache renewal does not invalidate a
+captured hit. Cache entries
 expire naturally; no flush, scan or promotion to a new version occurs.
 
 Deploy API writers and PUT clients together: older writers do not preserve the
@@ -181,3 +184,73 @@ also needs a disposable database and rolls back its DDL fixtures.
 `schema-persistence.integration.test.ts` requires `SCHEMA_DOCKER_TEST=1` and
 Docker; it creates/removes its own container and volume, including a simulated
 disk failure. Neither test should run against persistent development data.
+
+### Single-version deployment
+
+This is a coordinated breaking update: `revision` is removed and PUT accepts
+only `{ expectedVersion, metadata }`. Send the version read by the editor;
+the backend computes the next one. `expectedRevision` is rejected with 400.
+
+Stop old API instances and administrative writes before manually removing only
+`revision` from the JSON string stored at `dbai:schema:registry`. Preserve all
+other fields and keep the key without TTL. Then update clients and restart the
+new API. There is no conversion script or automatic legacy conversion.
+
+Question cache keys (`grafana_question_cache:*`) are separate from the registry;
+clearing them does not remove `revision`. Deleting the registry also discards
+administrative metadata, including visibility settings. Only reset it if those
+settings are disposable: startup synchronization recreates it from PostgreSQL
+with default settings, version 1 and a new creation identity.
+
+Question cache keys remain
+`grafana_question_cache:<createdAt>:v<version>:<question-hash>` with a 3600-second
+TTL. Entries store SQL plans/parameters, `schemaVersion`, `registryCreatedAt`
+and temporal binding information; PostgreSQL rows are fetched on every hit.
+Every real publication gives new requests a new cache identity, even when the
+effective context is unchanged. Old entries expire naturally. In-flight requests
+keep their snapshot but cannot publish/renew cache after their identity changes.
+
+### Question Manager
+
+- `GET /questions?limit=50&search=texto&cursor=...` returns
+  `{ questions: [{ id, question, query, type, schemaVersion, ttl }], nextCursor }`.
+  Search is a literal case-insensitive substring of the original question;
+  `type` is `table` or `timeseries`, and `ttl` is remaining seconds observed in
+  Redis. Listing never renews expiration, rewrites entries or executes SQL.
+- Only valid entries with original text and the current registry identity
+  (`createdAt` and `version`) appear. New publications store `question` separately
+  from the existing normalized cache identity, including temporal questions.
+  Legacy entries without text remain usable by the Query Engine under its
+  existing rules, but are omitted from administration. No migration is required.
+- `limit` is an integer from 1 to 100, default 50, and is a target rather than
+  a hard cap: a complete Redis SCAN batch can exceed it. Follow opaque
+  `nextCursor` values with the same search until `null`; there are no totals or
+  global ordering. Empty/nonmatching Redis batches do not terminate the search.
+  Concurrent mutations can cause duplicates or omissions; pages are not snapshots.
+- A schema identity change during/between pages returns 409
+  `{ error: 'schema_changed' }`; restart without a cursor. Invalid input returns
+  400 `{ error: 'invalid_request' }`. Unavailable Redis or an unreadable registry
+  returns 503 `{ error: 'infrastructure_failed' }`, not an empty listing.
+- `DELETE /questions/:id` returns 204 without a body, even when the entry has
+  already expired. Use the opaque `id` supplied by the listing.
+- `DELETE /questions` returns 204 after scanning/deleting the complete
+  `grafana_question_cache:*` namespace, including obsolete, malformed and legacy
+  entries. Registry, metadata, visibility and all other Redis keys are preserved.
+  Neither deletion requires a readable registry. An infrastructure error may
+  leave a partially completed cleanup and returns 503; completed deletions are
+  not rolled back.
+- In-flight queries continue normally and may repopulate cache during/after
+  deletion. Existing atomic schema-identity checks still suppress obsolete
+  publication/renewal. No extra version, lock or publication barrier is added.
+
+Local verification:
+
+```powershell
+node_modules/.bin/tsx --test src/services/question-management-service.test.ts src/services/get-dbai-answer-service.test.ts
+$env:QUESTION_DOCKER_TEST = '1'
+node_modules/.bin/tsx --test src/db/redis/question-cache-management.integration.test.ts
+```
+
+The opt-in integration test creates/removes its own Redis container without
+volumes, using `redis/redis-stack-server:latest` and a random localhost port. It
+does not use a persistent Redis instance or PostgreSQL.

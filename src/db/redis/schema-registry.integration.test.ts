@@ -63,8 +63,8 @@ test(
     ])
     assert.equal(initial.filter(result => result.changed).length, 1)
     const first = await requireSchemaRegistry()
+    assert.equal('revision' in first, false)
     assert.equal(first.version, 1)
-    assert.equal(first.revision, 1)
     assert.equal(await redis.ttl(registryKey), -1)
     assert.equal(await publishSchemaRegistry(null, first), false)
     const bytes = await redis.get(registryKey)
@@ -84,8 +84,8 @@ test(
       ],
     }
     const competing = await Promise.allSettled([
-      replaceSchemaMetadata(first.revision, metadata),
-      replaceSchemaMetadata(first.revision, {
+      replaceSchemaMetadata(first.version, metadata),
+      replaceSchemaMetadata(first.version, {
         tables: [{ ...metadata.tables[0], description: 'Other' }],
       }),
     ])
@@ -94,7 +94,6 @@ test(
       1
     )
     const second = await requireSchemaRegistry()
-    assert.equal(second.revision, 2)
     assert.equal(second.version, 2)
 
     // Force a real administrative commit between sync's read/capture and Lua CAS.
@@ -110,7 +109,7 @@ test(
       publications++
       if (!competingWrite) {
         competingWrite = true
-        await replaceSchemaMetadata(second.revision, {
+        await replaceSchemaMetadata(second.version, {
           tables: [{ ...metadata.tables[0], description: 'Concurrent' }],
         })
       }
@@ -247,10 +246,7 @@ test(
             race.mock.restore()
           }
         }
-        await redis.set(
-          registryKey,
-          JSON.stringify({ ...document, revision: document.revision + 1 })
-        )
+        await redis.set(registryKey, JSON.stringify(document))
         assert.ok(await getQueryByQuestion('atomic', identity))
         assert.ok((await redis.ttl(key)) > 3500)
         await storeQueryForQuestion(
@@ -282,7 +278,7 @@ test(
       await redis.config('SET', 'maxmemory-policy', 'noeviction')
       await redis.config('SET', 'maxmemory', '1')
       await assert.rejects(
-        replaceSchemaMetadata(synchronized.registry.revision, { tables: [] })
+        replaceSchemaMetadata(synchronized.registry.version, { tables: [] })
       )
       assert.equal(await redis.get(registryKey), committed)
     } finally {

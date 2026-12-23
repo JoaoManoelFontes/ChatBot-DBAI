@@ -451,7 +451,6 @@ export const registrySchema = z
     effectiveSchema,
     physicalChecksum: z.string().regex(/^[a-f0-9]{64}$/),
     version: z.number().int().positive().safe(),
-    revision: z.number().int().positive().safe(),
     createdAt: z.string().datetime(),
     lastSyncedAt: z.string().datetime(),
     updatedAt: z.string().datetime(),

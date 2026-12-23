@@ -21,7 +21,7 @@ const publishScript = `
 local current = redis.call('GET', KEYS[1])
 if current then
   local doc = cjson.decode(current)
-  if tostring(doc.revision) ~= ARGV[1] or doc.createdAt ~= ARGV[2] then return 0 end
+  if tostring(doc.version) ~= ARGV[1] or doc.createdAt ~= ARGV[2] then return 0 end
 elseif ARGV[1] ~= '' then
   return 0
 end
@@ -40,7 +40,7 @@ export async function publishSchemaRegistry(
         publishScript,
         1,
         registryKey,
-        previous?.revision.toString() ?? '',
+        previous?.version.toString() ?? '',
         previous?.createdAt ?? '',
         JSON.stringify(document)
       )) === 1

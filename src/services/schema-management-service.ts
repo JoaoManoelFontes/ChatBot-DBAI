@@ -34,12 +34,11 @@ function same(a: unknown, b: unknown) {
 }
 
 export async function replaceSchemaMetadata(
-  expectedRevision: number,
+  expectedVersion: number,
   input: Metadata
 ) {
   const previous = await requireSchemaRegistry()
-  if (previous.revision !== expectedRevision)
-    throw new SchemaManagementError(409)
+  if (previous.version !== expectedVersion) throw new SchemaManagementError(409)
   const metadata = normalizeMetadata(metadataWriteSchema.parse(input))
   const reconciled = reconcileMetadata(previous.physicalSchema, metadata)
   const disabled = [
@@ -147,10 +146,7 @@ export async function replaceSchemaMetadata(
     metadata: active,
     invalidMetadata: pending,
     effectiveSchema,
-    version:
-      previous.version +
-      Number(!same(effectiveSchema, previous.effectiveSchema)),
-    revision: previous.revision + 1,
+    version: previous.version + 1,
     updatedAt: new Date().toISOString(),
   }
   if (!(await publishSchemaRegistry(previous, candidate)))
@@ -202,11 +198,7 @@ export async function synchronizeSchema(
             invalidMetadata,
             effectiveSchema,
             physicalChecksum: physicalChecksum(physicalSchema),
-            version: previous
-              ? previous.version +
-                Number(!same(effectiveSchema, previous.effectiveSchema))
-              : 1,
-            revision: (previous?.revision ?? 0) + 1,
+            version: (previous?.version ?? 0) + 1,
             createdAt: previous?.createdAt ?? now,
             lastSyncedAt: now,
             updatedAt: now,
@@ -223,7 +215,6 @@ export async function synchronizeSchema(
           durationMs: Date.now() - started,
           oldVersion: previous?.version,
           version: candidate.version,
-          revision: candidate.revision,
           invalidations: reconciled.invalidMetadata.length,
         },
         'Schema synchronization completed'

@@ -139,7 +139,8 @@ export async function getDbaiAnswer(
           plan.type,
           identity,
           plan.timeRangeApplied,
-          timeRange?.from && timeRange.to ? timeRange : undefined
+          timeRange?.from && timeRange.to ? timeRange : undefined,
+          question
         ).catch(error =>
           logFailure({
             stage: 'cache_write',

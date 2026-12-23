@@ -74,7 +74,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       _script: string,
       _count: number,
       key: string,
-      revision: string,
+      version: string,
       createdAt: string,
       value: string
     ) => {
@@ -87,9 +87,9 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       const current = stored ? JSON.parse(stored) : null
       if (
         current
-          ? String(current.revision) !== revision ||
+          ? String(current.version) !== version ||
             current.createdAt !== createdAt
-          : revision !== ''
+          : version !== ''
       )
         return 0
       stored = String(value)
@@ -138,8 +138,8 @@ test('schema service, routes and lifecycle preserve complete registry states', a
     'creates, preserves no-op timestamps and separates comments from checksum',
     async () => {
       const initial = await synchronizeSchema('manual', logger)
+      assert.equal('revision' in initial.registry, false)
       assert.equal(initial.registry.version, 1)
-      assert.equal(initial.registry.revision, 1)
       const bytes = stored
       assert.equal((await synchronizeSchema('manual', logger)).changed, false)
       assert.equal(stored, bytes)
@@ -162,22 +162,21 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       assert.equal((await synchronizeSchema('manual', logger)).changed, false)
       assert.equal(stored, configuredBytes)
       assert.equal(
-        (await replaceSchemaMetadata(2, changed.metadata)).revision,
+        (await replaceSchemaMetadata(2, changed.metadata)).version,
         2
       )
       physical.schema[0].description = 'New PG comment'
       const masked = await synchronizeSchema('manual', logger)
-      assert.equal(masked.registry.version, 2)
-      assert.equal(masked.registry.revision, 3)
+      assert.equal(masked.registry.version, 3)
       const cleared = await replaceSchemaMetadata(3, { tables: [] })
       assert.equal(
         cleared.effectiveSchema.schema[0].description,
         'New PG comment'
       )
-      assert.equal(cleared.version, 3)
+      assert.equal(cleared.version, 4)
       physical.schema[0].description = 'Another comment'
       const unmasked = await synchronizeSchema('manual', logger)
-      assert.equal(unmasked.registry.version, 4)
+      assert.equal(unmasked.registry.version, 5)
       assert.equal(
         unmasked.registry.physicalChecksum,
         initial.registry.physicalChecksum
@@ -186,10 +185,41 @@ test('schema service, routes and lifecycle preserve complete registry states', a
   )
 
   await t.test(
-    'routes validate bodies, references, revisions and keep physical read envelope',
+    'routes validate bodies, references, versions and keep physical read envelope',
     async () => {
       const baseline = stored
       const current = await requireSchemaRegistry()
+      for (const payload of [
+        { expectedRevision: current.version, metadata: current.metadata },
+        {
+          expectedVersion: current.version,
+          expectedRevision: current.version,
+          metadata: current.metadata,
+        },
+        ...[0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1].map(expectedVersion => ({
+          expectedVersion,
+          metadata: current.metadata,
+        })),
+      ]) {
+        const response = await app.inject({
+          method: 'PUT',
+          url: '/schema/metadata',
+          payload,
+        })
+        assert.equal(response.statusCode, 400)
+        assert.equal(stored, baseline)
+      }
+      const identical = await app.inject({
+        method: 'PUT',
+        url: '/schema/metadata',
+        payload: {
+          expectedVersion: current.version,
+          metadata: current.metadata,
+        },
+      })
+      assert.equal(identical.statusCode, 200)
+      assert.equal('revision' in identical.json(), false)
+      assert.equal(stored, baseline)
       for (const metadata of [
         {
           tables: [
@@ -226,7 +256,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
         const response = await app.inject({
           method: 'PUT',
           url: '/schema/metadata',
-          payload: { expectedRevision: current.revision, metadata },
+          payload: { expectedVersion: current.version, metadata },
         })
         assert.equal(response.statusCode, 422)
         assert.equal(stored, baseline)
@@ -259,20 +289,21 @@ test('schema service, routes and lifecycle preserve complete registry states', a
         const response = await app.inject({
           method: 'PUT',
           url: '/schema/metadata',
-          payload: { expectedRevision: current.revision, metadata },
+          payload: { expectedVersion: current.version, metadata },
         })
         assert.equal(response.statusCode, 400)
       }
       const conflict = await app.inject({
         method: 'PUT',
         url: '/schema/metadata',
-        payload: { expectedRevision: 1, metadata: { tables: [] } },
+        payload: { expectedVersion: 1, metadata: { tables: [] } },
       })
       assert.equal(conflict.statusCode, 409)
       const count = captures
       for (const url of ['/schema', '/schema/metadata', '/pg/schema']) {
         const response = await app.inject(url)
         assert.equal(response.statusCode, 200)
+        assert.equal('revision' in response.json(), false)
         if (url === '/pg/schema')
           assert.deepEqual(response.json(), current.physicalSchema)
       }
@@ -290,10 +321,36 @@ test('schema service, routes and lifecycle preserve complete registry states', a
   )
 
   await t.test(
+    'two different edits from the same version cannot both publish',
+    async () => {
+      const current = await requireSchemaRegistry()
+      const metadata = (description: string) => ({
+        tables: [
+          {
+            schemaName: 'public',
+            name: 'events',
+            enabled: true,
+            description,
+            columns: [],
+          },
+        ],
+      })
+      const results = await Promise.allSettled([
+        replaceSchemaMetadata(current.version, metadata('First edit')),
+        replaceSchemaMetadata(current.version, metadata('Second edit')),
+      ])
+      assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+      const rejected = results.find(r => r.status === 'rejected')
+      assert.equal(rejected?.reason.statusCode, 409)
+      assert.equal((await requireSchemaRegistry()).version, current.version + 1)
+    }
+  )
+
+  await t.test(
     'retains invalid settings without reactivation and clears them on full PUT',
     async () => {
       const previous = await requireSchemaRegistry()
-      await replaceSchemaMetadata(previous.revision, {
+      await replaceSchemaMetadata(previous.version, {
         tables: [
           {
             name: 'events',
@@ -320,7 +377,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       const restored = (await synchronizeSchema('manual', logger)).registry
       assert.equal(restored.effectiveSchema.schema[0].time_column, undefined)
       assert.equal(restored.invalidMetadata.length, 1)
-      const reactivated = await replaceSchemaMetadata(restored.revision, {
+      const reactivated = await replaceSchemaMetadata(restored.version, {
         tables: [
           {
             name: 'events',
@@ -335,12 +392,11 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       physical = { schema: [], relations: [] }
       const removed = (await synchronizeSchema('manual', logger)).registry
       assert.equal(removed.invalidMetadata.length, 1)
-      const cleared = await replaceSchemaMetadata(removed.revision, {
+      const cleared = await replaceSchemaMetadata(removed.version, {
         tables: [],
       })
       assert.equal(cleared.invalidMetadata.length, 0)
-      assert.equal(cleared.version, removed.version)
-      assert.equal(cleared.revision, removed.revision + 1)
+      assert.equal(cleared.version, removed.version + 1)
     }
   )
 
@@ -370,7 +426,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       const current = await requireSchemaRegistry()
       physical.schema[0].description = 'Changed during capture'
       beforePublish = async () => {
-        await replaceSchemaMetadata(current.revision, {
+        await replaceSchemaMetadata(current.version, {
           tables: [
             {
               name: 'events',
@@ -415,16 +471,25 @@ test('schema service, routes and lifecycle preserve complete registry states', a
         description: 'Hidden override',
         columns: [{ name: 'at', enabled: false, description: 'Hidden date' }],
       }
-      const hidden = await replaceSchemaMetadata(initial.revision, {
+      const hidden = await replaceSchemaMetadata(initial.version, {
         tables: [configured],
       })
       assert.deepEqual(hidden.effectiveSchema.schema, [])
       assert.equal(hidden.physicalChecksum, initial.physicalChecksum)
-      const edited = await replaceSchemaMetadata(hidden.revision, {
+      const edited = await replaceSchemaMetadata(hidden.version, {
         tables: [{ ...configured, description: 'Changed while hidden' }],
       })
-      assert.equal(edited.version, hidden.version)
-      assert.equal(edited.revision, hidden.revision + 1)
+      assert.deepEqual(edited.effectiveSchema, hidden.effectiveSchema)
+      assert.equal(edited.version, hidden.version + 1)
+      physical.schema[0].description = 'Hidden physical change'
+      physical.schema[0].columns[0].description = 'Another hidden change'
+      const synced = (await synchronizeSchema('manual', logger)).registry
+      assert.deepEqual(synced.effectiveSchema, edited.effectiveSchema)
+      assert.equal(synced.version, edited.version + 1)
+      const unchanged = stored
+      await synchronizeSchema('manual', logger)
+      await replaceSchemaMetadata(synced.version, synced.metadata)
+      assert.equal(stored, unchanged)
       for (const [metadata, status] of [
         [{ tables: [] }, 422],
         [{ tables: [{ ...configured, columns: [] }] }, 422],
@@ -435,7 +500,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
         const response = await app.inject({
           method: 'PUT',
           url: '/schema/metadata',
-          payload: { expectedRevision: edited.revision, metadata },
+          payload: { expectedVersion: synced.version, metadata },
         })
         assert.equal(response.statusCode, status)
         assert.equal(stored, before)
@@ -446,7 +511,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
             method: 'PUT',
             url: '/schema/metadata',
             payload: {
-              expectedRevision: hidden.revision,
+              expectedVersion: hidden.version,
               metadata: { tables: [configured] },
             },
           })
@@ -475,12 +540,12 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       ]) {
         const before = stored
         await assert.rejects(
-          replaceSchemaMetadata(removed.revision, { tables: [entry] }),
+          replaceSchemaMetadata(removed.version, { tables: [entry] }),
           { statusCode: 422 }
         )
         assert.equal(stored, before)
       }
-      removed = await replaceSchemaMetadata(removed.revision, {
+      removed = await replaceSchemaMetadata(removed.version, {
         tables: [pending],
       })
       assert.equal(removed.invalidMetadata.length, 2)
@@ -490,11 +555,11 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       assert.equal(restored.metadata.tables[0].columns[0].enabled, false)
       assert.deepEqual(restored.effectiveSchema.schema, [])
       assert.equal(restored.metadata.tables[0].time_column, undefined)
-      const tableOnly = await replaceSchemaMetadata(restored.revision, {
+      const tableOnly = await replaceSchemaMetadata(restored.version, {
         tables: [{ ...pending, enabled: true }],
       })
       assert.deepEqual(tableOnly.effectiveSchema.schema[0].columns, [])
-      const shown = await replaceSchemaMetadata(tableOnly.revision, {
+      const shown = await replaceSchemaMetadata(tableOnly.version, {
         tables: [
           {
             ...pending,
@@ -507,20 +572,20 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       assert.equal(shown.effectiveSchema.schema[0].time_column, undefined)
 
       // A removed table may retain only a column-level protection.
-      await replaceSchemaMetadata(shown.revision, {
+      await replaceSchemaMetadata(shown.version, {
         tables: [{ ...pending, enabled: true }],
       })
       physical = { schema: [], relations: [] }
       removed = (await synchronizeSchema('manual', logger)).registry
       assert.equal(removed.invalidMetadata.length, 1)
-      await replaceSchemaMetadata(removed.revision, {
+      await replaceSchemaMetadata(removed.version, {
         tables: [{ ...pending, enabled: true }],
       })
       physical = savedPhysical
       const columnRestored = (await synchronizeSchema('manual', logger))
         .registry
       assert.equal(columnRestored.effectiveSchema.schema[0].columns.length, 0)
-      const enabled = await replaceSchemaMetadata(columnRestored.revision, {
+      const enabled = await replaceSchemaMetadata(columnRestored.version, {
         tables: [
           {
             ...pending,
@@ -529,7 +594,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
           },
         ],
       })
-      await replaceSchemaMetadata(enabled.revision, { tables: [] })
+      await replaceSchemaMetadata(enabled.version, { tables: [] })
 
       const before = stored
       const legacy = JSON.parse(stored ?? '')
@@ -556,7 +621,7 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       stored = before
       // Leave an override so the existing write-failure checks exercise a write.
       const current = await requireSchemaRegistry()
-      await replaceSchemaMetadata(current.revision, {
+      await replaceSchemaMetadata(current.version, {
         tables: [
           {
             schemaName: 'public',
@@ -582,17 +647,17 @@ test('schema service, routes and lifecycle preserve complete registry states', a
       captureError = false
       writeMode = 'reject'
       await assert.rejects(
-        replaceSchemaMetadata(current.revision, { tables: [] })
+        replaceSchemaMetadata(current.version, { tables: [] })
       )
       assert.equal(stored, before)
       writeMode = 'timeout'
       await assert.rejects(
-        replaceSchemaMetadata(current.revision, { tables: [] })
+        replaceSchemaMetadata(current.version, { tables: [] })
       )
       writeMode = 'ok'
       current = await requireSchemaRegistry()
       const committed = stored
-      const retried = await replaceSchemaMetadata(current.revision, {
+      const retried = await replaceSchemaMetadata(current.version, {
         tables: [],
       })
       assert.equal(retried.version, current.version)

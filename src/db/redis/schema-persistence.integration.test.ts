@@ -99,7 +99,6 @@ test(
         lastSyncedAt: now,
         updatedAt: now,
         version: 7,
-        revision: 12,
       })
     )
     try {

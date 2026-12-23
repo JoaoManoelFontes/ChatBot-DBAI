@@ -12,10 +12,15 @@ import { redis } from './db/redis/redis-client'
 import { env } from './env'
 import { getDbaiAnswerRoute } from './routes/get-dbai-answer-route'
 import { getPostgresSchema } from './routes/get-pg-schema'
+import { questionManagementRoute } from './routes/question-management-route'
 import { schemaManagementRoute } from './routes/schema-management-route'
 import { startSchemaSynchronization } from './services/schema-management-service'
 
-const app = fastify({ logger: true, disableRequestLogging: true })
+const app = fastify({
+  logger: true,
+  disableRequestLogging: true,
+  maxParamLength: 512,
+})
 
 app.setSerializerCompiler(serializerCompiler)
 app.setValidatorCompiler(validatorCompiler)
@@ -39,6 +44,7 @@ app.register(getDbaiAnswerRoute)
 
 app.register(getPostgresSchema)
 app.register(schemaManagementRoute)
+app.register(questionManagementRoute)
 
 let stopSchemaSynchronization = () => {}
 app.addHook('onReady', async () => {

@@ -34,15 +34,16 @@ if not ok or type(doc) ~= 'table' then return 0 end
 if doc.createdAt ~= ARGV[1] or type(doc.version) ~= 'number'
   or tostring(doc.version) ~= ARGV[2] then return 0 end
 if type(doc.physicalSchema) ~= 'table' or type(doc.metadata) ~= 'table'
-  or type(doc.effectiveSchema) ~= 'table' or type(doc.revision) ~= 'number'
+  or type(doc.effectiveSchema) ~= 'table'
   or type(doc.invalidMetadata) ~= 'table'
   or type(doc.physicalChecksum) ~= 'string' then return 0 end
 if type(doc.physicalSchema.schema) ~= 'table'
   or type(doc.physicalSchema.relations) ~= 'table'
   or type(doc.effectiveSchema.schema) ~= 'table'
   or type(doc.effectiveSchema.relations) ~= 'table'
-  or type(doc.metadata.tables) ~= 'table' or doc.revision < 1
-  or doc.revision % 1 ~= 0 or #doc.physicalChecksum ~= 64
+  or type(doc.metadata.tables) ~= 'table' or doc.version < 1
+  or doc.version > 9007199254740991 or doc.version % 1 ~= 0
+  or #doc.physicalChecksum ~= 64
   or not string.match(doc.physicalChecksum, '^[a-f0-9]+$') then return 0 end
 if ARGV[3] == 'publish' then
   return redis.call('SET', KEYS[2], ARGV[4], 'EX', 3600)
@@ -57,33 +58,8 @@ export async function getQueryByQuestion(
   const key = getQuestionKey(question, identity)
   const cached = await redis.get(key)
 
-  if (cached) {
-    let entry: unknown
-    try {
-      entry = JSON.parse(cached)
-    } catch {
-      return null
-    }
-    if (
-      !entry ||
-      typeof entry !== 'object' ||
-      !('type' in entry) ||
-      !('timeRangeApplied' in entry) ||
-      typeof entry.timeRangeApplied !== 'boolean' ||
-      (entry.type !== 'table' && entry.type !== 'timeseries') ||
-      !('query' in entry) ||
-      typeof entry.query !== 'string' ||
-      !('params' in entry) ||
-      !entry.params ||
-      typeof entry.params !== 'object' ||
-      !('param' in entry.params) ||
-      !Array.isArray(entry.params.param) ||
-      !('schemaVersion' in entry) ||
-      entry.schemaVersion !== identity.version ||
-      !('registryCreatedAt' in entry) ||
-      entry.registryCreatedAt !== identity.createdAt
-    )
-      return null
+  const entry = parseQuestionCache(cached, identity)
+  if (entry) {
     // Cache effects are best effort; an obtained snapshot remains usable.
     await redis
       .eval(
@@ -103,6 +79,49 @@ export async function getQueryByQuestion(
   return null
 }
 
+interface CachedQuestionPlan extends Record<string, unknown> {
+  query: string
+  params: { param: unknown[] }
+  type: SqlPlan['type']
+  timeRangeApplied: boolean
+  schemaVersion: number
+  registryCreatedAt: string
+}
+
+export function parseQuestionCache(
+  cached: string | null,
+  identity: SchemaIdentity
+): CachedQuestionPlan | null {
+  if (!cached) return null
+  let entry: unknown
+  try {
+    entry = JSON.parse(cached)
+  } catch {
+    return null
+  }
+  if (
+    !entry ||
+    typeof entry !== 'object' ||
+    !('type' in entry) ||
+    !('timeRangeApplied' in entry) ||
+    typeof entry.timeRangeApplied !== 'boolean' ||
+    (entry.type !== 'table' && entry.type !== 'timeseries') ||
+    !('query' in entry) ||
+    typeof entry.query !== 'string' ||
+    !('params' in entry) ||
+    !entry.params ||
+    typeof entry.params !== 'object' ||
+    !('param' in entry.params) ||
+    !Array.isArray(entry.params.param) ||
+    !('schemaVersion' in entry) ||
+    entry.schemaVersion !== identity.version ||
+    !('registryCreatedAt' in entry) ||
+    entry.registryCreatedAt !== identity.createdAt
+  )
+    return null
+  return entry as CachedQuestionPlan
+}
+
 export async function storeQueryForQuestion(
   question: string,
   query: string,
@@ -110,10 +129,12 @@ export async function storeQueryForQuestion(
   type: SqlPlan['type'],
   identity: SchemaIdentity,
   timeRangeApplied: boolean,
-  timeRange?: TimeRange
+  timeRange?: TimeRange,
+  originalQuestion: string = question
 ) {
   const key = getQuestionKey(question, identity)
   const value = JSON.stringify({
+    question: originalQuestion,
     query,
     params,
     type,

@@ -438,7 +438,6 @@ test('rejects duplicate/unknown fields and inconsistent registry context', () =>
     effectiveSchema: composeSchema(normalizeSchema(physical), { tables: [] }),
     physicalChecksum: physicalChecksum(physical),
     version: 1,
-    revision: 1,
     createdAt: now,
     updatedAt: now,
     lastSyncedAt: now,

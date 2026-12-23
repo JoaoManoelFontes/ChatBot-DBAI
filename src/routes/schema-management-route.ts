@@ -55,16 +55,15 @@ export const schemaManagementRoute: FastifyPluginAsyncZod = async app => {
             metadata: true,
             invalidMetadata: true,
             version: true,
-            revision: true,
           }),
           ...errors,
         },
       },
     },
     async () => {
-      const { metadata, invalidMetadata, version, revision } =
+      const { metadata, invalidMetadata, version } =
         await requireSchemaRegistry()
-      return { metadata, invalidMetadata, version, revision }
+      return { metadata, invalidMetadata, version }
     }
   )
 
@@ -75,7 +74,7 @@ export const schemaManagementRoute: FastifyPluginAsyncZod = async app => {
         tags: ['Schema'],
         body: z
           .object({
-            expectedRevision: z.number().int().positive().safe(),
+            expectedVersion: z.number().int().positive().safe(),
             metadata: metadataWriteSchema,
           })
           .strict(),
@@ -83,10 +82,7 @@ export const schemaManagementRoute: FastifyPluginAsyncZod = async app => {
       },
     },
     async request =>
-      replaceSchemaMetadata(
-        request.body.expectedRevision,
-        request.body.metadata
-      )
+      replaceSchemaMetadata(request.body.expectedVersion, request.body.metadata)
   )
 
   app.post(

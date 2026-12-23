@@ -30,7 +30,6 @@ test('orchestrates generation, backend execution, correction and cache locally',
     effectiveSchema: composeSchema(physical, metadata),
     physicalChecksum: physicalChecksum(physical),
     version: 1,
-    revision: 1,
     createdAt: '2026-01-01T00:00:00.000Z',
     lastSyncedAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
@@ -187,7 +186,16 @@ test('orchestrates generation, backend execution, correction and cache locally',
       }
       generated = [{ result: { status: 'plan', plan: temporalPlan } }]
       const miss = await getDbaiAnswer(params, log)
+      assert.equal(
+        JSON.parse(cache.get(reads[0]) ?? '').question,
+        params.question
+      )
+      // A valid legacy entry without text remains a hit without enrichment.
+      const legacy = JSON.parse(cache.get(reads[0]) ?? '')
+      legacy.question = undefined
+      cache.set(reads[0], JSON.stringify(legacy))
       const hit = await getDbaiAnswer(params, log)
+      assert.equal('question' in JSON.parse(cache.get(reads[0]) ?? ''), false)
       assert.deepEqual(hit, miss)
       assert.equal(miss.grafana_result[0].type, 'timeseries')
       assert.equal(requests.length, 1)
@@ -243,6 +251,66 @@ test('orchestrates generation, backend execution, correction and cache locally',
       await getDbaiAnswer({ ...params, question: 'Another question' }, log)
       assert.notEqual(reads[6], reads[0])
       assert.equal(requests.length, 3)
+    }
+  )
+
+  await t.test(
+    'invalidation permits in-flight completion, repopulation and normal regeneration',
+    async subtest => {
+      reset()
+      const { invalidateQuestion, invalidateQuestions } = await import(
+        './question-management-service'
+      )
+      subtest.mock.method(redis, 'scan', async () => ['0', [...cache.keys()]])
+      subtest.mock.method(redis, 'del', async (...keys: string[]) => {
+        let removed = 0
+        for (const key of keys) if (cache.delete(key)) removed++
+        return removed
+      })
+      await getDbaiAnswer({ question: 'Existing question' }, log)
+      assert.equal(cache.size, 1)
+      let entered = () => {}
+      let resume = () => {}
+      const started = new Promise<void>(resolve => {
+        entered = resolve
+      })
+      const gate = new Promise<void>(resolve => {
+        resume = resolve
+      })
+      const begin = pg.begin.bind(pg)
+      subtest.mock.method(pg, 'begin', (async (
+        ...args: Parameters<typeof pg.begin>
+      ) => {
+        entered()
+        await gate
+        return begin(...args)
+      }) as typeof pg.begin)
+      const pending = getDbaiAnswer({ question: 'Concurrent question' }, log)
+      await started
+      await invalidateQuestions()
+      assert.equal(cache.size, 0)
+      resume()
+      const result = await pending
+      assert.equal(cache.size, 1)
+      const key = [...cache.keys()][0]
+      assert.equal(
+        JSON.parse(cache.get(key) ?? '').question,
+        'Concurrent question'
+      )
+      const generatedBefore = requests.length
+      assert.deepEqual(
+        await getDbaiAnswer({ question: 'Concurrent question' }, log),
+        result
+      )
+      assert.equal(requests.length, generatedBefore)
+      await invalidateQuestion(Buffer.from(key).toString('base64url'))
+      assert.equal(cache.size, 0)
+      assert.deepEqual(
+        await getDbaiAnswer({ question: 'Concurrent question' }, log),
+        result
+      )
+      assert.equal(requests.length, generatedBefore + 1)
+      assert.equal(cache.size, 1)
     }
   )
 
@@ -325,7 +393,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
     'cache effects use the current identity without changing a captured hit or retrying',
     async () => {
       for (const replacement of [
-        { ...initialRegistry, version: 2, revision: 2 },
+        { ...initialRegistry, version: 2 },
         { ...initialRegistry, createdAt: '2026-02-01T00:00:00.000Z' },
         null,
       ]) {
@@ -344,7 +412,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
       }
       reset()
       beforeCacheEffect = () => {
-        registry = JSON.stringify({ ...initialRegistry, revision: 99 })
+        registry = JSON.stringify({ ...initialRegistry, version: 1 })
       }
       await getDbaiAnswer({ question: 'Q' }, log)
       await getDbaiAnswer({ question: 'Q' }, log)
@@ -477,7 +545,7 @@ test('orchestrates generation, backend execution, correction and cache locally',
         assert.equal(renewals.length, 0)
       }
       const previousRequests = requests.length
-      registry = JSON.stringify({ ...initialRegistry, version: 2, revision: 2 })
+      registry = JSON.stringify({ ...initialRegistry, version: 2 })
       await getDbaiAnswer({ question: 'Q' }, log)
       assert.notEqual(reads.at(-1), key)
       registry = JSON.stringify({
@@ -539,7 +607,6 @@ test('orchestrates generation, backend execution, correction and cache locally',
         registry = JSON.stringify({
           ...captured,
           version: 2,
-          revision: 2,
           metadata: changedMetadata,
           effectiveSchema: composeSchema(physical, changedMetadata),
         })
@@ -584,7 +651,6 @@ test('orchestrates generation, backend execution, correction and cache locally',
         registry = JSON.stringify({
           ...initialRegistry,
           version: 2,
-          revision: 2,
         })
       }
       failures = [{ code: '42703' }]
